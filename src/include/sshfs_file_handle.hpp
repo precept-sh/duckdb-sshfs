@@ -85,6 +85,9 @@ private:
   std::atomic<bool> has_upload_error{false};
   std::exception_ptr first_upload_error;
   size_t max_concurrent_uploads = 2; // Conservative for SFTP
+  // The part number whose upload may start next: chunks append in order.
+  // Guarded by buffers_lock.
+  size_t next_upload_part = 0;
   size_t total_bytes_written =
       0; // Total bytes written by DuckDB (for progress)
 

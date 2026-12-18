@@ -488,6 +488,19 @@ void SSHFSFileHandle::UploadChunkAsync(
                   << std::endl;
       }
 
+      // Chunks append to the file, so they must reach the server in order:
+      // with several uploads in flight, a later chunk's thread could take the
+      // session lock first and append ahead of (or, for chunk 1, before the
+      // creation by) the chunk before it. Wait for this chunk's turn, and do
+      // not append past a chunk that failed.
+      {
+        std::unique_lock<std::mutex> lock(buffers_lock);
+        upload_complete_cv.wait(lock, [this, &buffer]() {
+          return next_upload_part == buffer->part_no || has_upload_error.load();
+        });
+      }
+      CheckUploadErrors();
+
       // Upload directly to final file (append for chunks after first)
       ssh_client->UploadChunk(path, buffer->data.data(), buffer->data.size(),
                               !is_first_chunk);
@@ -527,6 +540,13 @@ void SSHFSFileHandle::UploadChunkAsync(
     // by the next write or the close). Free it now: keeping every chunk until
     // the close held the whole file in memory when the writer outran the upload.
     ReleaseBuffer(buffer);
+
+    // Let the next chunk go (a failed one has set has_upload_error, which
+    // releases every waiter)
+    {
+      std::lock_guard<std::mutex> lock(buffers_lock);
+      next_upload_part = buffer->part_no + 1;
+    }
 
     // Decrement in-progress counter and notify
     uploads_in_progress.fetch_sub(1);
