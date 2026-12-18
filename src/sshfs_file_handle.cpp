@@ -476,6 +476,7 @@ void SSHFSFileHandle::UploadChunkAsync(
   // Launch detached thread for upload
   std::thread upload_thread([this, buffer]() {
     auto upload_start = std::chrono::steady_clock::now();
+    const size_t chunk_bytes = buffer->data.size();
 
     try {
       bool is_first_chunk = (buffer->part_no == 0);
@@ -494,7 +495,7 @@ void SSHFSFileHandle::UploadChunkAsync(
       // Mark as successfully uploaded
       buffer->uploaded.store(true);
       chunks_uploaded.fetch_add(1);
-      bytes_uploaded.fetch_add(buffer->data.size());
+      bytes_uploaded.fetch_add(chunk_bytes);
 
       auto upload_end = std::chrono::steady_clock::now();
       auto upload_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -502,7 +503,7 @@ void SSHFSFileHandle::UploadChunkAsync(
                            .count();
       if (IsDebugLoggingEnabled()) {
         double mb_per_sec =
-            buffer->data.size() / (1024.0 * 1024.0) / (upload_ms / 1000.0);
+            chunk_bytes / (1024.0 * 1024.0) / (upload_ms / 1000.0);
         std::cerr << "  [ASYNC] Completed chunk #" << buffer->part_no << " in "
                   << upload_ms << "ms (" << mb_per_sec << " MB/s)" << std::endl;
       }
@@ -521,12 +522,28 @@ void SSHFSFileHandle::UploadChunkAsync(
       buffer->upload_error = std::current_exception();
     }
 
+    // The chunk's data is not needed once its upload has ended, whether it
+    // succeeded or failed (a failure is kept in first_upload_error and thrown
+    // by the next write or the close). Free it now: keeping every chunk until
+    // the close held the whole file in memory when the writer outran the upload.
+    ReleaseBuffer(buffer);
+
     // Decrement in-progress counter and notify
     uploads_in_progress.fetch_sub(1);
     upload_complete_cv.notify_all();
   });
 
   upload_thread.detach();
+}
+
+void SSHFSFileHandle::ReleaseBuffer(
+    const std::shared_ptr<SSHFSWriteBuffer> &buffer) {
+  std::lock_guard<std::mutex> lock(buffers_lock);
+  // swap with an empty vector: clear() alone keeps the capacity allocated
+  std::vector<char>().swap(buffer->data);
+  write_buffers.erase(
+      std::remove(write_buffers.begin(), write_buffers.end(), buffer),
+      write_buffers.end());
 }
 
 LIBSSH2_SFTP_ATTRIBUTES SSHFSFileHandle::GetCachedFileStats() {

@@ -73,7 +73,8 @@ private:
   LIBSSH2_SFTP_ATTRIBUTES cached_file_stats;
   bool stats_cached = false;
 
-  // Streaming upload members (async chunk uploads like S3)
+  // Streaming upload members (async chunk uploads like S3). Holds only the
+  // chunks whose upload has not ended: at most max_concurrent_uploads of them.
   std::vector<std::shared_ptr<SSHFSWriteBuffer>> write_buffers;
   std::mutex buffers_lock;
   std::condition_variable upload_complete_cv;
@@ -109,6 +110,8 @@ private:
 
   // Streaming upload methods
   void UploadChunkAsync(std::shared_ptr<SSHFSWriteBuffer> buffer);
+  // Frees a chunk's data and drops it from write_buffers once its upload ended
+  void ReleaseBuffer(const std::shared_ptr<SSHFSWriteBuffer> &buffer);
   void CheckUploadErrors();
 };
 
