@@ -87,6 +87,24 @@ private:
   size_t total_bytes_written =
       0; // Total bytes written by DuckDB (for progress)
 
+  // Read-ahead: a read-only handle keeps one SFTP read handle open for its
+  // lifetime and serves reads from a buffer of DEFAULT_READAHEAD bytes
+  // (SSHFS_READAHEAD=<bytes> overrides it; 0 restores open/read/close per
+  // request). The session lease is taken per fetch, not held across requests.
+  static constexpr size_t DEFAULT_READAHEAD = 4 * 1024 * 1024;
+  size_t readahead = 0;
+  std::mutex ra_mutex; // guards the read-ahead state below
+
+  LIBSSH2_SFTP_HANDLE *read_handle = nullptr;
+  uint64_t read_handle_generation = 0;
+  idx_t read_handle_pos = 0;
+  std::vector<char> ra_buf;
+  idx_t ra_start = 0;
+  idx_t ra_len = 0;
+  int64_t ReadBuffered(void *buffer, int64_t nr_bytes);
+  size_t FetchInto(char *dst, size_t n, idx_t offset);
+  void CloseReadHandle();
+
   void FlushChunk();
 
   // Streaming upload methods

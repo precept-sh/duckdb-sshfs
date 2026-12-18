@@ -92,6 +92,10 @@ public:
     LIBSSH2_SFTP *sftp;
   };
 
+  // Bumped on every Disconnect; read handles kept open across requests
+  // compare it to know whether their libssh2 handle died with the session.
+  std::atomic<uint64_t> generation{0};
+
   // SFTP-only operations (no SSH command execution)
   void CreateDirectorySFTP(const std::string &remote_path);
   void RemoveDirectorySFTP(const std::string &remote_path);

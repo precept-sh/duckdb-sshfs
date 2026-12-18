@@ -4,6 +4,8 @@
 #include "sshfs_filesystem.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <thread>
 
@@ -20,7 +22,116 @@ SSHFSFileHandle::SSHFSFileHandle(FileSystem &file_system, std::string path,
   // Initialize write buffer
   write_buffer.reserve(chunk_size);
 
+  if (flags.OpenForReading() && !flags.OpenForWriting()) {
+    const char *ra = std::getenv("SSHFS_READAHEAD");
+    readahead = ra ? static_cast<size_t>(std::strtoull(ra, nullptr, 10))
+                   : DEFAULT_READAHEAD;
+  }
+
   SSHFS_LOG("  [HANDLE] Created file handle for " << params.remote_path);
+}
+
+// Close the kept-open read handle under the session lease. A handle from an
+// earlier session generation died with that session and is only dropped.
+void SSHFSFileHandle::CloseReadHandle() {
+  if (!read_handle) {
+    return;
+  }
+  auto *handle = read_handle;
+  read_handle = nullptr;
+  try {
+    SSHClient::SFTPLease lease(*ssh_client);
+    if (read_handle_generation == ssh_client->generation.load()) {
+      libssh2_sftp_close(handle);
+    }
+  } catch (...) {
+  }
+}
+
+// Read n bytes at offset through the kept-open handle, in 256 KiB
+// libssh2 reads like the stock path. Returns fewer than n only at EOF.
+size_t SSHFSFileHandle::FetchInto(char *dst, size_t n, idx_t offset) {
+  const int MAX_RETRIES = 5;
+  for (int attempt = 0;; attempt++) {
+    try {
+      SSHClient::SFTPLease lease(*ssh_client);
+      LIBSSH2_SFTP *sftp = lease.Get();
+      if (read_handle && read_handle_generation != ssh_client->generation.load()) {
+        read_handle = nullptr;
+      }
+      if (!read_handle) {
+        read_handle = libssh2_sftp_open(sftp, path.c_str(), LIBSSH2_FXF_READ, 0);
+        if (!read_handle) {
+          throw IOException("Failed to open remote file for reading: %s (SFTP error %d)",
+                            path.c_str(), static_cast<int>(libssh2_sftp_last_error(sftp)));
+        }
+        read_handle_generation = ssh_client->generation.load();
+        read_handle_pos = 0;
+      }
+      if (read_handle_pos != offset) {
+        libssh2_sftp_seek64(read_handle, offset);
+        read_handle_pos = offset;
+      }
+      const size_t CHUNK_SIZE = 262144;
+      size_t total_read = 0;
+      while (total_read < n) {
+        ssize_t nread = libssh2_sftp_read(read_handle, dst + total_read,
+                                          std::min(n - total_read, CHUNK_SIZE));
+        if (nread < 0) {
+          if (nread == LIBSSH2_ERROR_TIMEOUT || nread == LIBSSH2_ERROR_SOCKET_DISCONNECT ||
+              nread == LIBSSH2_ERROR_SOCKET_SEND || nread == LIBSSH2_ERROR_SOCKET_RECV) {
+            throw IOException("Transient SFTP error: %zd", nread);
+          }
+          throw IOException("Failed to read from SFTP file: %s (libssh2 error: %zd)",
+                            path.c_str(), nread);
+        } else if (nread == 0) {
+          break;
+        }
+        total_read += nread;
+        read_handle_pos += nread;
+      }
+      return total_read;
+    } catch (const IOException &e) {
+      bool is_transient = std::string(e.what()).find("Transient") != std::string::npos;
+      if (!is_transient || attempt >= MAX_RETRIES) {
+        throw;
+      }
+      read_handle = nullptr;
+      ssh_client->Disconnect();
+      std::this_thread::sleep_for(std::chrono::milliseconds(100 * (attempt + 1)));
+      ssh_client->Connect();
+    }
+  }
+}
+
+int64_t SSHFSFileHandle::ReadBuffered(void *buffer, int64_t nr_bytes) {
+  std::lock_guard<std::mutex> guard(ra_mutex);
+  char *out = static_cast<char *>(buffer);
+  size_t total = 0;
+  const size_t want_total = static_cast<size_t>(nr_bytes);
+  while (total < want_total) {
+    if (file_position >= ra_start && file_position < ra_start + ra_len) {
+      size_t n = std::min<size_t>(want_total - total, ra_start + ra_len - file_position);
+      memcpy(out + total, ra_buf.data() + (file_position - ra_start), n);
+      file_position += n;
+      total += n;
+      continue;
+    }
+    size_t remaining = want_total - total;
+    if (remaining >= readahead) {
+      size_t got = FetchInto(out + total, remaining, file_position);
+      file_position += got;
+      total += got;
+      break;
+    }
+    ra_buf.resize(readahead);
+    ra_start = file_position;
+    ra_len = FetchInto(ra_buf.data(), readahead, file_position);
+    if (ra_len == 0) {
+      break;
+    }
+  }
+  return static_cast<int64_t>(total);
 }
 
 SSHFSFileHandle::~SSHFSFileHandle() {
@@ -34,7 +145,8 @@ SSHFSFileHandle::~SSHFSFileHandle() {
 void SSHFSFileHandle::Close() {
   auto close_start = std::chrono::steady_clock::now();
 
-  // No read handle cleanup needed - we open/close per read operation
+  // Only the read-ahead path keeps a read handle open
+  CloseReadHandle();
 
   if (!write_buffer.empty() || buffer_dirty) {
     try {
@@ -139,6 +251,10 @@ int64_t SSHFSFileHandle::Read(void *buffer, int64_t nr_bytes) {
 
   if (!ssh_client) {
     throw IOException("SSHFSFileHandle::Read: ssh_client is null");
+  }
+
+  if (readahead > 0) {
+    return ReadBuffered(buffer, nr_bytes);
   }
 
   auto read_start = std::chrono::steady_clock::now();

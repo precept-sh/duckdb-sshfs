@@ -8,6 +8,8 @@
 #include <iostream>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <cstdlib>
 #include <poll.h>
 #include <sstream>
 #include <sys/socket.h>
@@ -130,6 +132,16 @@ void SSHClient::Connect() {
       }
 
       freeaddrinfo(res);
+
+      // TCP_NODELAY on the SSH socket: Nagle plus delayed ACK turns each small
+      // SFTP request into a 25 ms / 92 ms alternation. SSHFS_NODELAY=0 opts out.
+      {
+        const char *nodelay = std::getenv("SSHFS_NODELAY");
+        if (!nodelay || std::string(nodelay) != "0") {
+          int one = 1;
+          setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        }
+      }
 
       // Initialize SSH session
       InitializeSession();
@@ -550,6 +562,7 @@ void SSHClient::Disconnect() {
     return;
   }
 
+  generation.fetch_add(1);
   CleanupSFTPPool();
   CleanupSession();
   connected = false;
