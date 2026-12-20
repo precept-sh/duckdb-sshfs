@@ -4,6 +4,7 @@
 #include "duckdb/common/file_system.hpp"
 #include "ssh_client.hpp"
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <exception>
 #include <libssh2.h>
@@ -69,16 +70,12 @@ private:
   size_t chunk_size = 50 * 1024 * 1024; // 50MB default
   size_t chunk_count = 0;
 
-  // Read handle caching - keep SFTP session open across reads
-  LIBSSH2_SFTP *read_sftp = nullptr;
-  LIBSSH2_SFTP_HANDLE *read_handle = nullptr;
-  bool read_initialized = false;
-
   // File stats caching - avoid repeated SFTP stat calls
   LIBSSH2_SFTP_ATTRIBUTES cached_file_stats;
   bool stats_cached = false;
 
-  // Streaming upload members (async chunk uploads like S3)
+  // Streaming upload members (async chunk uploads like S3). Holds only the
+  // chunks whose upload has not ended: at most max_concurrent_uploads of them.
   std::vector<std::shared_ptr<SSHFSWriteBuffer>> write_buffers;
   std::mutex buffers_lock;
   std::condition_variable upload_complete_cv;
@@ -89,15 +86,45 @@ private:
   std::atomic<bool> has_upload_error{false};
   std::exception_ptr first_upload_error;
   size_t max_concurrent_uploads = 2; // Conservative for SFTP
+  // The part number whose upload may start next: chunks append in order.
+  // Guarded by buffers_lock.
+  size_t next_upload_part = 0;
   size_t total_bytes_written =
       0; // Total bytes written by DuckDB (for progress)
 
+  // Read-ahead: a read-only handle keeps one SFTP read handle open for its
+  // lifetime and serves reads from a buffer of DEFAULT_READAHEAD bytes
+  // (SSHFS_READAHEAD=<bytes> overrides it; 0 restores open/read/close per
+  // request). The session lease is taken per fetch, not held across requests.
+  static constexpr size_t DEFAULT_READAHEAD = 4 * 1024 * 1024;
+  size_t readahead = 0;
+  std::mutex ra_mutex; // guards the read-ahead state below
+
+  LIBSSH2_SFTP_HANDLE *read_handle = nullptr;
+  uint64_t read_handle_generation = 0;
+  idx_t read_handle_pos = 0;
+  std::vector<char> ra_buf;
+  idx_t ra_start = 0;
+  idx_t ra_len = 0;
+  // What the buffer and the read handle were taken from: the file's size and
+  // modification time when they were first read. A change drops both
+  // (DropReadAheadIfChanged), so a file replaced while this handle is open is
+  // read as it is now, never from the buffer of the file it was.
+  LIBSSH2_SFTP_ATTRIBUTES ra_stats;
+  bool ra_stats_taken = false;
+  idx_t ra_served_end = 0; // the end of the furthest read served so far
+  std::chrono::steady_clock::time_point ra_checked_at;
+  void DropReadAheadIfChanged();
+  int64_t ReadBuffered(void *buffer, int64_t nr_bytes);
+  size_t FetchInto(char *dst, size_t n, idx_t offset);
+  void CloseReadHandle();
+
   void FlushChunk();
-  void OpenForRead();     // Lazily open SFTP and file handle
-  void CloseReadHandle(); // Close read handle
 
   // Streaming upload methods
   void UploadChunkAsync(std::shared_ptr<SSHFSWriteBuffer> buffer);
+  // Frees a chunk's data and drops it from write_buffers once its upload ended
+  void ReleaseBuffer(const std::shared_ptr<SSHFSWriteBuffer> &buffer);
   void CheckUploadErrors();
 };
 
