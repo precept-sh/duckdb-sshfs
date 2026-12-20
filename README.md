@@ -241,6 +241,13 @@ ssh-add ~/.ssh/your_key
 - `ssh_keepalive`: Keepalive interval in seconds, 0 to disable (default: 60)
 - `sshfs_strict_crypto`: Restrict SSH to non-NIST algorithms only (default: false)
 - `sshfs_debug_logging`: Enable debug logging (default: false)
+- `sshfs_tee`: Register a local copy that the first read of a remote file writes as it goes (see below)
+
+#### Tee: a local copy written by the first read
+
+`SET GLOBAL sshfs_tee = '<copy path><TAB><sshfs url><TAB><size>'` registers `<copy path>` as the local copy of the remote file at `<sshfs url>`, which is `<size>` bytes. Nothing is transferred by the `SET`. A read of `<copy path>` (by any connection of the database, with any reader: `read_csv`, `read_parquet`, a compressed or zip file) takes the ranges the copy already holds from the local file and fetches the rest from the remote, writing every range it fetches (the 4 MiB read-ahead windows too) into the copy at its own offset, whatever order the reader asks in. So the first pass over the file costs what a read of the remote costs, and a pass after it costs only the ranges the first did not reach. A first read that stops early (a `LIMIT`, an error) leaves a partial copy that the next read fills in as it reads; a read never sees a short file.
+
+The bytes go to `<copy path>.partial` (0600); each range fetched is also appended to `<copy path>.ranges` as a `<start> <end>` line (half-open). When the ranges cover the whole file, `.partial` is renamed to `<copy path>`: there is no file of that name before that, and once it exists a read of it is a plain local read. Registrations end with the database.
 
 #### Strict Crypto Mode
 

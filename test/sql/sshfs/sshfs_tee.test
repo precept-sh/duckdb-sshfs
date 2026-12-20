@@ -1,0 +1,108 @@
+# name: test/sql/sshfs/sshfs_tee.test
+# description: A local copy that the first read of a remote file writes as it goes (sshfs_tee)
+# group: [sshfs]
+
+require sshfs
+
+require-env SSHFS_TEST_SERVER_AVAILABLE 1
+
+require-env SSHFS_TEST_USERNAME
+
+require-env SSHFS_TEST_PORT
+
+# Override default behaviour of skipping errors
+set ignore_error_messages
+
+statement ok
+CREATE SECRET sshfs_tee_test (
+    TYPE SSH,
+    USERNAME '${SSHFS_TEST_USERNAME}',
+    KEY_PATH 'scripts/test-ssh-key',
+    PORT ${SSHFS_TEST_PORT}
+);
+
+# 1000 rows, 11788 bytes
+statement ok
+COPY (SELECT range AS id, 'row ' || range::VARCHAR AS name FROM range(1000)) TO 'sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/tee_test.csv' (HEADER, DELIMITER ',');
+
+# Registering is not reading: nothing is fetched, and no file has the copy's name.
+statement ok
+SET GLOBAL sshfs_tee = '__TEST_DIR__/tee_whole.csv	sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/tee_test.csv	11788';
+
+# The first read of the copy's name reads the remote file, and writes the copy as it goes.
+query II
+SELECT count(*), sum(id) FROM read_csv('__TEST_DIR__/tee_whole.csv');
+----
+1000	499500
+
+# The copy is whole, so it reads the same without the server: it is a plain local file now.
+query II
+SELECT count(*), sum(id) FROM read_csv('__TEST_DIR__/tee_whole.csv');
+----
+1000	499500
+
+query I
+SELECT size FROM read_blob('__TEST_DIR__/tee_whole.csv');
+----
+11788
+
+# A first read that stops early leaves a copy that the next read fills in: never a short file.
+statement ok
+SET GLOBAL sshfs_tee = '__TEST_DIR__/tee_early.csv	sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/tee_test.csv	11788';
+
+query I
+SELECT count(*) FROM (SELECT * FROM read_csv('__TEST_DIR__/tee_early.csv') LIMIT 3);
+----
+3
+
+query II
+SELECT count(*), sum(id) FROM read_csv('__TEST_DIR__/tee_early.csv');
+----
+1000	499500
+
+query I
+SELECT size FROM read_blob('__TEST_DIR__/tee_early.csv');
+----
+11788
+
+# A file that is replaced while its copy is being made is never spliced into the copy: the stat
+# the copy was begun from (11788 bytes) no longer matches the file, so the read fails.
+statement ok
+COPY (SELECT range AS id, 'row ' || range::VARCHAR AS name FROM range(500)) TO 'sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/tee_replaced.csv' (HEADER, DELIMITER ',');
+
+statement ok
+SET GLOBAL sshfs_tee = '__TEST_DIR__/tee_stale.csv	sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/tee_replaced.csv	11788';
+
+statement error
+SELECT count(*), sum(id) FROM read_csv('__TEST_DIR__/tee_stale.csv');
+----
+changed on the server
+
+# The file as it is now: read through the stale-buffer check with the right size, it reads the
+# new bytes and its copy is the new file.
+query I
+SELECT size FROM read_blob('sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/tee_replaced.csv');
+----
+5788
+
+statement ok
+SET GLOBAL sshfs_tee = '__TEST_DIR__/tee_fresh.csv	sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/tee_replaced.csv	5788';
+
+query II
+SELECT count(*), sum(id) FROM read_csv('__TEST_DIR__/tee_fresh.csv');
+----
+500	124750
+
+query I
+SELECT size FROM read_blob('__TEST_DIR__/tee_fresh.csv');
+----
+5788
+
+# A tee that is not given its three fields is refused.
+statement error
+SET GLOBAL sshfs_tee = 'only one field';
+----
+sshfs_tee takes
+
+statement ok
+DROP SECRET sshfs_tee_test;

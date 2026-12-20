@@ -24,6 +24,7 @@ set(EXTENSION_SOURCES
     src/sshfs_extension.cpp
     src/sshfs_filesystem.cpp
     src/sshfs_file_handle.cpp
+    src/sshfs_tee.cpp
     src/ssh_client.cpp
     src/ssh_secrets.cpp
     src/ssh_config.cpp

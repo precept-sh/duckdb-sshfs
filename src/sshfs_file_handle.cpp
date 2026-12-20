@@ -50,7 +50,7 @@ void SSHFSFileHandle::CloseReadHandle() {
 
 // Read n bytes at offset through the kept-open handle, in 256 KiB
 // libssh2 reads like the stock path. Returns fewer than n only at EOF.
-size_t SSHFSFileHandle::FetchInto(char *dst, size_t n, idx_t offset) {
+size_t SSHFSFileHandle::FetchRemote(char *dst, size_t n, idx_t offset) {
   const int MAX_RETRIES = 5;
   for (int attempt = 0;; attempt++) {
     try {
@@ -118,6 +118,16 @@ void SSHFSFileHandle::DropReadAheadIfChanged() {
     return; // The fetch reports a file that cannot be read.
   }
   ra_checked_at = std::chrono::steady_clock::now();
+  // A copy is the file it was begun from: a file that is not that size any
+  // more would be spliced into it, so the read fails instead (the next run
+  // copies the file as it is then).
+  if (tee && (now.flags & LIBSSH2_SFTP_ATTR_SIZE) &&
+      now.filesize != tee->size) {
+    throw IOException("%s changed on the server while its local copy was being "
+                      "written: it had %llu bytes and has %llu",
+                      path, static_cast<unsigned long long>(tee->size),
+                      static_cast<unsigned long long>(now.filesize));
+  }
   if (!ra_stats_taken) {
     ra_stats = now;
     ra_stats_taken = true;
@@ -130,6 +140,11 @@ void SSHFSFileHandle::DropReadAheadIfChanged() {
   if (!size_changed && !time_changed) {
     return;
   }
+  if (tee) {
+    throw IOException("%s changed on the server while its local copy was being "
+                      "written (its modification time moved)",
+                      path);
+  }
   SSHFS_LOG("  [READ] " << path << " changed on the server: dropping the "
                        << "read-ahead buffer and the read handle");
   CloseReadHandle();
@@ -139,8 +154,54 @@ void SSHFSFileHandle::DropReadAheadIfChanged() {
   stats_cached = true;
 }
 
+// With a tee, the bytes a read needs come from the copy where it holds them
+// and from the remote where it does not; each range fetched is written into
+// the copy at its offset before it is used. The read-ahead buffer and a direct
+// read both fetch through here, so every range fetched is held.
+size_t SSHFSFileHandle::FetchInto(char *dst, size_t n, idx_t offset) {
+  if (!tee) {
+    return FetchRemote(dst, n, offset);
+  }
+  size_t total = 0;
+  while (total < n && offset + total < tee->size) {
+    idx_t at = offset + total;
+    idx_t held_to = tee->CoveredEnd(at);
+    if (held_to > at) {
+      size_t m = static_cast<size_t>(std::min<idx_t>(n - total, held_to - at));
+      tee->ReadLocal(dst + total, m, at);
+      total += m;
+      continue;
+    }
+    size_t want = static_cast<size_t>(
+        std::min<idx_t>(n - total, tee->NextCoveredStart(at) - at));
+    size_t got = FetchRemote(dst + total, want, at);
+    if (got == 0) {
+      throw IOException("%s is shorter than the %llu bytes it had when its copy "
+                        "began",
+                        path, static_cast<unsigned long long>(tee->size));
+    }
+    tee->Record(dst + total, got, at);
+    total += got;
+  }
+  return total;
+}
+
+int64_t SSHFSFileHandle::ReadAt(void *buffer, int64_t nr_bytes, idx_t location) {
+  if (readahead > 0 && nr_bytes > 0 && buffer && ssh_client) {
+    std::lock_guard<std::mutex> guard(ra_mutex);
+    file_position = location;
+    return ReadBufferedLocked(buffer, nr_bytes);
+  }
+  Seek(location);
+  return Read(buffer, nr_bytes);
+}
+
 int64_t SSHFSFileHandle::ReadBuffered(void *buffer, int64_t nr_bytes) {
   std::lock_guard<std::mutex> guard(ra_mutex);
+  return ReadBufferedLocked(buffer, nr_bytes);
+}
+
+int64_t SSHFSFileHandle::ReadBufferedLocked(void *buffer, int64_t nr_bytes) {
   char *out = static_cast<char *>(buffer);
   size_t total = 0;
   const size_t want_total = static_cast<size_t>(nr_bytes);

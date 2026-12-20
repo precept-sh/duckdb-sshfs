@@ -3,15 +3,20 @@
 #include "duckdb.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "ssh_client.hpp"
+#include "sshfs_tee.hpp"
 #include <memory>
 #include <unordered_map>
 
 namespace duckdb {
 
+class SSHFSFileSystem;
+// Drops `fs` from the registry the `sshfs_tee` setting finds filesystems in.
+void ForgetSSHFSFileSystem(const SSHFSFileSystem *fs);
+
 class SSHFSFileSystem : public FileSystem {
 public:
   SSHFSFileSystem();
-  ~SSHFSFileSystem() override = default;
+  ~SSHFSFileSystem() override;
 
   // FileSystem interface implementation
   unique_ptr<FileHandle>
@@ -76,7 +81,18 @@ public:
                                                FileOpener *opener);
   SSHConnectionParams ParseURL(const string &path, FileOpener *opener);
 
+  // Local copies of remote files that their first read writes as it goes (see
+  // sshfs_tee.hpp). A registered copy's path is handled here, not by the local
+  // filesystem; once the copy is whole, here means opening it as a local file.
+  void RegisterTee(const string &copy_path, const string &source_url,
+                   idx_t size);
+  std::shared_ptr<TeeCopy> TeeOf(const string &path);
+
 private:
+  unique_ptr<FileSystem> local_fs;
+  std::unordered_map<string, std::shared_ptr<TeeCopy>> tees;
+  std::mutex tee_mutex;
+
   // Connection pool
   std::unordered_map<string, std::shared_ptr<SSHClient>> client_pool;
   std::mutex pool_mutex;

@@ -10,6 +10,45 @@
 
 namespace duckdb {
 
+// The SSHFS filesystem of each database, so a setting can reach its own.
+static std::mutex g_fs_mutex;
+static std::unordered_map<const DatabaseInstance *, SSHFSFileSystem *> g_fs;
+
+void ForgetSSHFSFileSystem(const SSHFSFileSystem *fs) {
+  std::lock_guard<std::mutex> guard(g_fs_mutex);
+  for (auto it = g_fs.begin(); it != g_fs.end();) {
+    it = it->second == fs ? g_fs.erase(it) : std::next(it);
+  }
+}
+
+// `SET sshfs_tee = '<copy path>\t<sshfs url>\t<size>'` registers a local copy
+// of the remote file that the first read of <copy path> writes as it goes
+// (sshfs_tee.hpp). The three fields are tab separated.
+static void SetTee(ClientContext &context, SetScope scope, Value &parameter) {
+  auto spec = parameter.ToString();
+  if (spec.empty()) {
+    return;
+  }
+  auto first = spec.find('\t');
+  auto second = first == string::npos ? string::npos : spec.find('\t', first + 1);
+  if (second == string::npos) {
+    throw InvalidInputException(
+        "sshfs_tee takes '<copy path>\\t<url>\\t<size>'");
+  }
+  SSHFSFileSystem *fs = nullptr;
+  {
+    std::lock_guard<std::mutex> guard(g_fs_mutex);
+    auto found = g_fs.find(&DatabaseInstance::GetDatabase(context));
+    fs = found == g_fs.end() ? nullptr : found->second;
+  }
+  if (!fs) {
+    throw InvalidInputException("sshfs_tee: the sshfs extension is not loaded");
+  }
+  fs->RegisterTee(spec.substr(0, first),
+                  spec.substr(first + 1, second - first - 1),
+                  static_cast<idx_t>(std::stoull(spec.substr(second + 1))));
+}
+
 static void LoadInternal(ExtensionLoader &loader) {
   // Register SSHFS file system
   auto &db = loader.GetDatabaseInstance();
@@ -61,8 +100,22 @@ static void LoadInternal(ExtensionLoader &loader) {
       "algorithms (default: false)",
       LogicalType::BOOLEAN, Value(false));
 
+  config.AddExtensionOption(
+      "sshfs_tee",
+      "Register a local copy of a remote file that its first read writes as "
+      "it goes: '<copy path>\\t<sshfs url>\\t<size>'. Reads of <copy path> "
+      "take what the copy holds from it and the rest from the remote, "
+      "writing it into the copy; the copy is the whole file once every range "
+      "has been read.",
+      LogicalType::VARCHAR, Value(""), SetTee);
+
   auto &fs = db.GetFileSystem();
-  fs.RegisterSubSystem(make_uniq<SSHFSFileSystem>());
+  auto sshfs = make_uniq<SSHFSFileSystem>();
+  {
+    std::lock_guard<std::mutex> guard(g_fs_mutex);
+    g_fs[&db] = sshfs.get();
+  }
+  fs.RegisterSubSystem(std::move(sshfs));
 
   // Register SSH secrets
   CreateSSHSecretFunctions::Register(loader);
