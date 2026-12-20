@@ -4,28 +4,12 @@
 #include "sshfs_filesystem.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <thread>
 
 namespace duckdb {
-
-// Global mutex to serialize all SFTP reads across all file handles
-// Critical for servers with strict SFTP session limits (e.g., Hetzner)
-// Ensures only one file handle reads at a time, sharing the single SFTP session
-static std::mutex g_sftp_read_mutex;
-
-// Global cache of SFTP file handles (one per file path)
-// Allows multiple DuckDB file handles to share one SFTP file handle
-// Key: file path, Value: {sftp_session, file_handle, read_mutex}
-struct GlobalFileHandle {
-  LIBSSH2_SFTP *sftp;
-  LIBSSH2_SFTP_HANDLE *handle;
-  std::shared_ptr<SSHClient> client;
-  std::shared_ptr<std::mutex>
-      read_mutex; // Protects concurrent reads on this handle
-};
-static std::unordered_map<std::string, GlobalFileHandle> g_file_handles;
-static std::mutex g_file_handles_mutex;
 
 SSHFSFileHandle::SSHFSFileHandle(FileSystem &file_system, std::string path,
                                  FileOpenFlags flags,
@@ -38,7 +22,162 @@ SSHFSFileHandle::SSHFSFileHandle(FileSystem &file_system, std::string path,
   // Initialize write buffer
   write_buffer.reserve(chunk_size);
 
+  if (flags.OpenForReading() && !flags.OpenForWriting()) {
+    const char *ra = std::getenv("SSHFS_READAHEAD");
+    readahead = ra ? static_cast<size_t>(std::strtoull(ra, nullptr, 10))
+                   : DEFAULT_READAHEAD;
+  }
+
   SSHFS_LOG("  [HANDLE] Created file handle for " << params.remote_path);
+}
+
+// Close the kept-open read handle under the session lease. A handle from an
+// earlier session generation died with that session and is only dropped.
+void SSHFSFileHandle::CloseReadHandle() {
+  if (!read_handle) {
+    return;
+  }
+  auto *handle = read_handle;
+  read_handle = nullptr;
+  try {
+    SSHClient::SFTPLease lease(*ssh_client);
+    if (read_handle_generation == ssh_client->generation.load()) {
+      libssh2_sftp_close(handle);
+    }
+  } catch (...) {
+  }
+}
+
+// Read n bytes at offset through the kept-open handle, in 256 KiB
+// libssh2 reads like the stock path. Returns fewer than n only at EOF.
+size_t SSHFSFileHandle::FetchInto(char *dst, size_t n, idx_t offset) {
+  const int MAX_RETRIES = 5;
+  for (int attempt = 0;; attempt++) {
+    try {
+      SSHClient::SFTPLease lease(*ssh_client);
+      LIBSSH2_SFTP *sftp = lease.Get();
+      if (read_handle && read_handle_generation != ssh_client->generation.load()) {
+        read_handle = nullptr;
+      }
+      if (!read_handle) {
+        read_handle = libssh2_sftp_open(sftp, path.c_str(), LIBSSH2_FXF_READ, 0);
+        if (!read_handle) {
+          throw IOException("Failed to open remote file for reading: %s (SFTP error %d)",
+                            path.c_str(), static_cast<int>(libssh2_sftp_last_error(sftp)));
+        }
+        read_handle_generation = ssh_client->generation.load();
+        read_handle_pos = 0;
+      }
+      if (read_handle_pos != offset) {
+        libssh2_sftp_seek64(read_handle, offset);
+        read_handle_pos = offset;
+      }
+      const size_t CHUNK_SIZE = 262144;
+      size_t total_read = 0;
+      while (total_read < n) {
+        ssize_t nread = libssh2_sftp_read(read_handle, dst + total_read,
+                                          std::min(n - total_read, CHUNK_SIZE));
+        if (nread < 0) {
+          if (nread == LIBSSH2_ERROR_TIMEOUT || nread == LIBSSH2_ERROR_SOCKET_DISCONNECT ||
+              nread == LIBSSH2_ERROR_SOCKET_SEND || nread == LIBSSH2_ERROR_SOCKET_RECV) {
+            throw IOException("Transient SFTP error: %zd", nread);
+          }
+          throw IOException("Failed to read from SFTP file: %s (libssh2 error: %zd)",
+                            path.c_str(), nread);
+        } else if (nread == 0) {
+          break;
+        }
+        total_read += nread;
+        read_handle_pos += nread;
+      }
+      return total_read;
+    } catch (const IOException &e) {
+      bool is_transient = std::string(e.what()).find("Transient") != std::string::npos;
+      if (!is_transient || attempt >= MAX_RETRIES) {
+        throw;
+      }
+      read_handle = nullptr;
+      ssh_client->Disconnect();
+      std::this_thread::sleep_for(std::chrono::milliseconds(100 * (attempt + 1)));
+      ssh_client->Connect();
+    }
+  }
+}
+
+// A file replaced or rewritten while this handle is open (a new file renamed
+// over it, a producer appending) is not the file the buffer and the read
+// handle hold: the read handle keeps the old file's inode and the buffer its
+// bytes. Compare the file's size and modification time with what the first
+// fetch saw; on a change drop both (and the cached stats DuckDB sizes the file
+// by), so the next fetch opens the file as it is now. Caller holds ra_mutex.
+void SSHFSFileHandle::DropReadAheadIfChanged() {
+  LIBSSH2_SFTP_ATTRIBUTES now;
+  try {
+    now = ssh_client->GetFileStats(path);
+  } catch (...) {
+    return; // The fetch reports a file that cannot be read.
+  }
+  ra_checked_at = std::chrono::steady_clock::now();
+  if (!ra_stats_taken) {
+    ra_stats = now;
+    ra_stats_taken = true;
+    return;
+  }
+  const bool size_changed = (now.flags & LIBSSH2_SFTP_ATTR_SIZE) &&
+                            now.filesize != ra_stats.filesize;
+  const bool time_changed = (now.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) &&
+                            now.mtime != ra_stats.mtime;
+  if (!size_changed && !time_changed) {
+    return;
+  }
+  SSHFS_LOG("  [READ] " << path << " changed on the server: dropping the "
+                       << "read-ahead buffer and the read handle");
+  CloseReadHandle();
+  ra_len = 0;
+  ra_stats = now;
+  cached_file_stats = now;
+  stats_cached = true;
+}
+
+int64_t SSHFSFileHandle::ReadBuffered(void *buffer, int64_t nr_bytes) {
+  std::lock_guard<std::mutex> guard(ra_mutex);
+  char *out = static_cast<char *>(buffer);
+  size_t total = 0;
+  const size_t want_total = static_cast<size_t>(nr_bytes);
+  // Bytes this handle already served are read again from the buffer: check
+  // that the file is still the one it holds, at most once a second.
+  static constexpr auto RECHECK_INTERVAL = std::chrono::seconds(1);
+  if (file_position < ra_served_end && ra_len > 0 &&
+      std::chrono::steady_clock::now() - ra_checked_at >= RECHECK_INTERVAL) {
+    DropReadAheadIfChanged();
+  }
+  while (total < want_total) {
+    if (file_position >= ra_start && file_position < ra_start + ra_len) {
+      size_t n = std::min<size_t>(want_total - total, ra_start + ra_len - file_position);
+      memcpy(out + total, ra_buf.data() + (file_position - ra_start), n);
+      file_position += n;
+      total += n;
+      continue;
+    }
+    // Every fetch is of the file as it is now: the first one takes the
+    // baseline, a later one drops what a changed file left behind.
+    DropReadAheadIfChanged();
+    size_t remaining = want_total - total;
+    if (remaining >= readahead) {
+      size_t got = FetchInto(out + total, remaining, file_position);
+      file_position += got;
+      total += got;
+      break;
+    }
+    ra_buf.resize(readahead);
+    ra_start = file_position;
+    ra_len = FetchInto(ra_buf.data(), readahead, file_position);
+    if (ra_len == 0) {
+      break;
+    }
+  }
+  ra_served_end = std::max<idx_t>(ra_served_end, file_position);
+  return static_cast<int64_t>(total);
 }
 
 SSHFSFileHandle::~SSHFSFileHandle() {
@@ -52,7 +191,8 @@ SSHFSFileHandle::~SSHFSFileHandle() {
 void SSHFSFileHandle::Close() {
   auto close_start = std::chrono::steady_clock::now();
 
-  // No read handle cleanup needed - we open/close per read operation
+  // Only the read-ahead path keeps a read handle open
+  CloseReadHandle();
 
   if (!write_buffer.empty() || buffer_dirty) {
     try {
@@ -159,6 +299,10 @@ int64_t SSHFSFileHandle::Read(void *buffer, int64_t nr_bytes) {
     throw IOException("SSHFSFileHandle::Read: ssh_client is null");
   }
 
+  if (readahead > 0) {
+    return ReadBuffered(buffer, nr_bytes);
+  }
+
   auto read_start = std::chrono::steady_clock::now();
 
   if (IsDebugLoggingEnabled()) {
@@ -173,21 +317,13 @@ int64_t SSHFSFileHandle::Read(void *buffer, int64_t nr_bytes) {
 
   while (retry_count <= MAX_RETRIES) {
     try {
-      // Serialize ALL SFTP operations globally (critical for thread safety)
-      // libssh2 SFTP sessions share the same SSH socket and are NOT thread-safe
-      // We borrow single SFTP session, open file, read, close file, return
-      // session
-      // - all within this lock
-      std::lock_guard<std::mutex> lock(g_sftp_read_mutex);
-
-      if (!ssh_client->IsConnected()) {
-        ssh_client->Connect();
-      }
-
-      // Borrow the single SFTP session from pool (reused across all reads)
-      // This is safe because we close the file handle immediately after reading
+      // Serialize ALL libssh2 use on this client's session (libssh2 sessions
+      // are NOT thread-safe). The lease holds the client's session lock,
+      // connecting first if needed, and the pooled SFTP channel until the end
+      // of this scope: open file, read, close file, release.
       auto sftp_borrow_start = std::chrono::steady_clock::now();
-      LIBSSH2_SFTP *sftp = ssh_client->BorrowSFTPSession();
+      SSHClient::SFTPLease lease(*ssh_client);
+      LIBSSH2_SFTP *sftp = lease.Get();
       auto sftp_borrow_ms =
           std::chrono::duration_cast<std::chrono::milliseconds>(
               std::chrono::steady_clock::now() - sftp_borrow_start)
@@ -199,7 +335,6 @@ int64_t SSHFSFileHandle::Read(void *buffer, int64_t nr_bytes) {
           libssh2_sftp_open(sftp, path.c_str(), LIBSSH2_FXF_READ, 0);
       if (!handle) {
         int sftp_error = libssh2_sftp_last_error(sftp);
-        ssh_client->ReturnSFTPSession(sftp);
         throw IOException("Failed to open remote file for reading: %s\n"
                           "  → SFTP error code: %d\n"
                           "  → File may not exist, check path and permissions\n"
@@ -240,7 +375,6 @@ int64_t SSHFSFileHandle::Read(void *buffer, int64_t nr_bytes) {
                       << ", total_read so far: " << total_read << std::endl;
           }
           libssh2_sftp_close(handle);
-          ssh_client->ReturnSFTPSession(sftp);
 
           // Check if this is a transient error worth retrying
           if (nread == LIBSSH2_ERROR_TIMEOUT ||
@@ -262,9 +396,8 @@ int64_t SSHFSFileHandle::Read(void *buffer, int64_t nr_bytes) {
         total_read += nread;
       }
 
-      // Close file and return session to pool
+      // Close file; the lease returns the SFTP channel to the pool
       libssh2_sftp_close(handle);
-      ssh_client->ReturnSFTPSession(sftp);
 
       // Update file position
       file_position += total_read;
@@ -369,78 +502,6 @@ void SSHFSFileHandle::FlushChunk() {
   }
 }
 
-void SSHFSFileHandle::OpenForRead() {
-  if (read_initialized) {
-    return; // Already open
-  }
-
-  auto open_start = std::chrono::steady_clock::now();
-
-  if (!ssh_client->IsConnected()) {
-    ssh_client->Connect();
-  }
-
-  // Borrow SFTP session from pool (shared across file handles)
-  // This allows multiple file handles to share one SFTP session efficiently
-  // Critical for servers with strict session limits (e.g., Hetzner)
-  auto sftp_init_start = std::chrono::steady_clock::now();
-  read_sftp = ssh_client->BorrowSFTPSession();
-  auto sftp_init_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::steady_clock::now() - sftp_init_start)
-                          .count();
-
-  // Open file for reading (kept open for entire file handle lifetime)
-  auto file_open_start = std::chrono::steady_clock::now();
-  read_handle = libssh2_sftp_open(read_sftp, path.c_str(), LIBSSH2_FXF_READ, 0);
-  if (!read_handle) {
-    int sftp_error = libssh2_sftp_last_error(read_sftp);
-    char *err_msg = nullptr;
-    int session_error = libssh2_session_last_error(ssh_client->GetSession(),
-                                                   &err_msg, nullptr, 0);
-    libssh2_sftp_shutdown(read_sftp);
-    read_sftp = nullptr;
-    throw IOException("Failed to open remote file for reading: %s\n"
-                      "  SFTP error: %d\n"
-                      "  Session error: %d (%s)",
-                      path.c_str(), sftp_error, session_error,
-                      err_msg ? err_msg : "Unknown error");
-  }
-  auto file_open_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::steady_clock::now() - file_open_start)
-                          .count();
-
-  read_initialized = true;
-
-  auto open_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                     std::chrono::steady_clock::now() - open_start)
-                     .count();
-
-  if (IsDebugLoggingEnabled()) {
-    std::cerr << "  [READ-INIT] SFTP init: " << sftp_init_ms
-              << "ms, file open: " << file_open_ms << "ms, total: " << open_ms
-              << "ms (CACHED for file lifetime)" << std::endl;
-  }
-}
-
-void SSHFSFileHandle::CloseReadHandle() {
-  if (!read_initialized) {
-    return; // Nothing to close
-  }
-
-  if (read_handle) {
-    libssh2_sftp_close(read_handle);
-    read_handle = nullptr;
-  }
-
-  if (read_sftp) {
-    // Return SFTP session to pool for reuse (shared across file handles)
-    ssh_client->ReturnSFTPSession(read_sftp);
-    read_sftp = nullptr;
-  }
-
-  read_initialized = false;
-}
-
 void SSHFSFileHandle::CheckUploadErrors() {
   if (has_upload_error.load()) {
     if (first_upload_error) {
@@ -461,6 +522,7 @@ void SSHFSFileHandle::UploadChunkAsync(
   // Launch detached thread for upload
   std::thread upload_thread([this, buffer]() {
     auto upload_start = std::chrono::steady_clock::now();
+    const size_t chunk_bytes = buffer->data.size();
 
     try {
       bool is_first_chunk = (buffer->part_no == 0);
@@ -472,6 +534,19 @@ void SSHFSFileHandle::UploadChunkAsync(
                   << std::endl;
       }
 
+      // Chunks append to the file, so they must reach the server in order:
+      // with several uploads in flight, a later chunk's thread could take the
+      // session lock first and append ahead of (or, for chunk 1, before the
+      // creation by) the chunk before it. Wait for this chunk's turn, and do
+      // not append past a chunk that failed.
+      {
+        std::unique_lock<std::mutex> lock(buffers_lock);
+        upload_complete_cv.wait(lock, [this, &buffer]() {
+          return next_upload_part == buffer->part_no || has_upload_error.load();
+        });
+      }
+      CheckUploadErrors();
+
       // Upload directly to final file (append for chunks after first)
       ssh_client->UploadChunk(path, buffer->data.data(), buffer->data.size(),
                               !is_first_chunk);
@@ -479,7 +554,7 @@ void SSHFSFileHandle::UploadChunkAsync(
       // Mark as successfully uploaded
       buffer->uploaded.store(true);
       chunks_uploaded.fetch_add(1);
-      bytes_uploaded.fetch_add(buffer->data.size());
+      bytes_uploaded.fetch_add(chunk_bytes);
 
       auto upload_end = std::chrono::steady_clock::now();
       auto upload_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -487,7 +562,7 @@ void SSHFSFileHandle::UploadChunkAsync(
                            .count();
       if (IsDebugLoggingEnabled()) {
         double mb_per_sec =
-            buffer->data.size() / (1024.0 * 1024.0) / (upload_ms / 1000.0);
+            chunk_bytes / (1024.0 * 1024.0) / (upload_ms / 1000.0);
         std::cerr << "  [ASYNC] Completed chunk #" << buffer->part_no << " in "
                   << upload_ms << "ms (" << mb_per_sec << " MB/s)" << std::endl;
       }
@@ -506,12 +581,35 @@ void SSHFSFileHandle::UploadChunkAsync(
       buffer->upload_error = std::current_exception();
     }
 
+    // The chunk's data is not needed once its upload has ended, whether it
+    // succeeded or failed (a failure is kept in first_upload_error and thrown
+    // by the next write or the close). Free it now: keeping every chunk until
+    // the close held the whole file in memory when the writer outran the upload.
+    ReleaseBuffer(buffer);
+
+    // Let the next chunk go (a failed one has set has_upload_error, which
+    // releases every waiter)
+    {
+      std::lock_guard<std::mutex> lock(buffers_lock);
+      next_upload_part = buffer->part_no + 1;
+    }
+
     // Decrement in-progress counter and notify
     uploads_in_progress.fetch_sub(1);
     upload_complete_cv.notify_all();
   });
 
   upload_thread.detach();
+}
+
+void SSHFSFileHandle::ReleaseBuffer(
+    const std::shared_ptr<SSHFSWriteBuffer> &buffer) {
+  std::lock_guard<std::mutex> lock(buffers_lock);
+  // swap with an empty vector: clear() alone keeps the capacity allocated
+  std::vector<char>().swap(buffer->data);
+  write_buffers.erase(
+      std::remove(write_buffers.begin(), write_buffers.end(), buffer),
+      write_buffers.end());
 }
 
 LIBSSH2_SFTP_ATTRIBUTES SSHFSFileHandle::GetCachedFileStats() {
