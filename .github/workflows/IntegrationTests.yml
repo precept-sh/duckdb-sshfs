@@ -20,6 +20,7 @@ jobs:
       SSHFS_TEST_PASSWORD: duckdb_sshfs_password
       SSHFS_TEST_BASE_URL: sshfs://localhost:2222
       SSHFS_TEST_PORT: 2222
+      SSHFS_TEST_SFTP_PORT: 2223
       CORE_EXTENSIONS: "parquet;json"
       GEN: ninja
       VCPKG_TOOLCHAIN_PATH: ${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake

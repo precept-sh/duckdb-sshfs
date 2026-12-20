@@ -18,6 +18,7 @@ struct SSHConnectionParams {
   std::string username;
   std::string password;
   std::string key_path;
+  std::string passphrase;  // Decrypts the private key at key_path, if it has one
   std::string remote_path; // Path on the remote server
 
   // Authentication

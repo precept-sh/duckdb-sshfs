@@ -147,6 +147,27 @@ This means you can:
 - `IdentityFile`: Path to private key file
 - `Include`: Include other SSH config files
 
+### Secrets per address, and key passphrases
+
+A secret is found by the URL's address. A secret scoped to `[user@]host[:port]/` (the trailing slash ends the address)
+is used for that user and port on that host only, and wins over one scoped to the host alone. A user name with `@`, `:`
+or `/` in it is written percent-encoded (`user%40example.com`) in the URL and in the scope.
+
+```sql
+CREATE SECRET alice (TYPE SSH, USERNAME 'alice', KEY_PATH '~/.ssh/alice', PASSPHRASE 'its passphrase',
+                     SCOPE 'sshfs://alice@files.example.com:22/');
+CREATE SECRET bob (TYPE SSH, USERNAME 'bob', PASSWORD 'secret', SCOPE 'sshfs://bob@files.example.com:22/');
+
+SELECT * FROM 'sshfs://alice@files.example.com:22/data.csv';  -- alice's secret
+SELECT * FROM 'sshfs://bob@files.example.com:22/data.csv';    -- bob's secret
+```
+
+`PASSPHRASE` decrypts a private key that has one. `duckdb_secrets()` shows it, like `PASSWORD`, as redacted.
+
+A read-only handle keeps a 4 MiB read-ahead buffer. It compares the file's size and modification time with what the
+buffer holds each time it refills (and, at most once a second, when it serves bytes it served before). A file replaced
+or rewritten while the handle is open drops the buffer and the read handle, and the next read opens the file as it is now.
+
 ### SSH Agent Support
 
 The extension automatically uses SSH agent for authentication if the `SSH_AUTH_SOCK` environment variable is set. This allows you to use keys loaded in your SSH agent without specifying them in secrets or config files.

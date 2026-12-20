@@ -4,6 +4,7 @@
 #include "duckdb/common/file_system.hpp"
 #include "ssh_client.hpp"
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <exception>
 #include <libssh2.h>
@@ -105,6 +106,15 @@ private:
   std::vector<char> ra_buf;
   idx_t ra_start = 0;
   idx_t ra_len = 0;
+  // What the buffer and the read handle were taken from: the file's size and
+  // modification time when they were first read. A change drops both
+  // (DropReadAheadIfChanged), so a file replaced while this handle is open is
+  // read as it is now, never from the buffer of the file it was.
+  LIBSSH2_SFTP_ATTRIBUTES ra_stats;
+  bool ra_stats_taken = false;
+  idx_t ra_served_end = 0; // the end of the furthest read served so far
+  std::chrono::steady_clock::time_point ra_checked_at;
+  void DropReadAheadIfChanged();
   int64_t ReadBuffered(void *buffer, int64_t nr_bytes);
   size_t FetchInto(char *dst, size_t n, idx_t offset);
   void CloseReadHandle();

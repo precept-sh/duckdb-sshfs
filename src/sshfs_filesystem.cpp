@@ -6,6 +6,7 @@
 #include "ssh_config.hpp"
 #include "ssh_helpers.hpp"
 #include "sshfs_file_handle.hpp"
+#include <cctype>
 #include <ctime>
 #include <regex>
 
@@ -260,6 +261,25 @@ bool SSHFSFileSystem::OnDiskFile(FileHandle &handle) {
   return false;
 }
 
+// A URL's user part with its %XX escapes decoded, so a user name that holds
+// "@", ":" or "/" (an e-mail address, a DOMAIN\user) can stand in front of the
+// host. A "%" that does not start an escape stays as it is.
+static string PercentDecode(const string &text) {
+  string decoded;
+  decoded.reserve(text.size());
+  for (size_t i = 0; i < text.size(); i++) {
+    if (text[i] == '%' && i + 2 < text.size() &&
+        std::isxdigit(static_cast<unsigned char>(text[i + 1])) &&
+        std::isxdigit(static_cast<unsigned char>(text[i + 2]))) {
+      decoded.push_back(static_cast<char>(std::stoi(text.substr(i + 1, 2), nullptr, 16)));
+      i += 2;
+    } else {
+      decoded.push_back(text[i]);
+    }
+  }
+  return decoded;
+}
+
 SSHConnectionParams SSHFSFileSystem::ParseURL(const string &path,
                                               FileOpener *opener) {
   SSHConnectionParams params;
@@ -287,9 +307,14 @@ SSHConnectionParams SSHFSFileSystem::ParseURL(const string &path,
 
   // Username is optional in URL - can be provided via secret
   if (matches[1].matched) {
-    params.username = matches[1].str();
+    params.username = PercentDecode(matches[1].str());
   }
   params.hostname = matches[2].str();
+  // The address as the URL wrote it ([user@]host[:port]): a secret scoped to
+  // it (`sshfs://user@host:22/`) is that connection's and no other's.
+  const std::string url_authority =
+      (matches[1].matched ? matches[1].str() + "@" : "") + matches[2].str() +
+      (matches[3].matched ? ":" + matches[3].str() : "");
   if (matches[3].matched) {
     params.port = std::stoi(matches[3].str());
   } else {
@@ -396,8 +421,16 @@ SSHConnectionParams SSHFSFileSystem::ParseURL(const string &path,
           std::string lookup_key = host_alias_resolved
                                        ? url_prefix + original_host_alias
                                        : url_prefix + params.hostname;
-          auto secret_match =
-              secret_manager->LookupSecret(*transaction, lookup_key, "ssh");
+          // A secret scoped to this URL's own address wins over one scoped to
+          // the host alone: two users (or ports) on one host each have their
+          // secret. The trailing slash ends the address, so a scope for
+          // `user@host:22/` never claims `user@host:220`.
+          auto secret_match = secret_manager->LookupSecret(
+              *transaction, url_prefix + url_authority + "/", "ssh");
+          if (!secret_match.HasMatch()) {
+            secret_match =
+                secret_manager->LookupSecret(*transaction, lookup_key, "ssh");
+          }
 
           if (secret_match.HasMatch()) {
             auto &base_secret = secret_match.GetSecret();
@@ -413,6 +446,9 @@ SSHConnectionParams SSHFSFileSystem::ParseURL(const string &path,
               }
               if (secret->TryGetValue("key_path", value)) {
                 params.key_path = value.ToString();
+              }
+              if (secret->TryGetValue("passphrase", value)) {
+                params.passphrase = value.ToString();
               }
               if (secret->TryGetValue("use_agent", value)) {
                 params.use_agent = value.GetValue<bool>();

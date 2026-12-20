@@ -104,11 +104,53 @@ size_t SSHFSFileHandle::FetchInto(char *dst, size_t n, idx_t offset) {
   }
 }
 
+// A file replaced or rewritten while this handle is open (a new file renamed
+// over it, a producer appending) is not the file the buffer and the read
+// handle hold: the read handle keeps the old file's inode and the buffer its
+// bytes. Compare the file's size and modification time with what the first
+// fetch saw; on a change drop both (and the cached stats DuckDB sizes the file
+// by), so the next fetch opens the file as it is now. Caller holds ra_mutex.
+void SSHFSFileHandle::DropReadAheadIfChanged() {
+  LIBSSH2_SFTP_ATTRIBUTES now;
+  try {
+    now = ssh_client->GetFileStats(path);
+  } catch (...) {
+    return; // The fetch reports a file that cannot be read.
+  }
+  ra_checked_at = std::chrono::steady_clock::now();
+  if (!ra_stats_taken) {
+    ra_stats = now;
+    ra_stats_taken = true;
+    return;
+  }
+  const bool size_changed = (now.flags & LIBSSH2_SFTP_ATTR_SIZE) &&
+                            now.filesize != ra_stats.filesize;
+  const bool time_changed = (now.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) &&
+                            now.mtime != ra_stats.mtime;
+  if (!size_changed && !time_changed) {
+    return;
+  }
+  SSHFS_LOG("  [READ] " << path << " changed on the server: dropping the "
+                       << "read-ahead buffer and the read handle");
+  CloseReadHandle();
+  ra_len = 0;
+  ra_stats = now;
+  cached_file_stats = now;
+  stats_cached = true;
+}
+
 int64_t SSHFSFileHandle::ReadBuffered(void *buffer, int64_t nr_bytes) {
   std::lock_guard<std::mutex> guard(ra_mutex);
   char *out = static_cast<char *>(buffer);
   size_t total = 0;
   const size_t want_total = static_cast<size_t>(nr_bytes);
+  // Bytes this handle already served are read again from the buffer: check
+  // that the file is still the one it holds, at most once a second.
+  static constexpr auto RECHECK_INTERVAL = std::chrono::seconds(1);
+  if (file_position < ra_served_end && ra_len > 0 &&
+      std::chrono::steady_clock::now() - ra_checked_at >= RECHECK_INTERVAL) {
+    DropReadAheadIfChanged();
+  }
   while (total < want_total) {
     if (file_position >= ra_start && file_position < ra_start + ra_len) {
       size_t n = std::min<size_t>(want_total - total, ra_start + ra_len - file_position);
@@ -117,6 +159,9 @@ int64_t SSHFSFileHandle::ReadBuffered(void *buffer, int64_t nr_bytes) {
       total += n;
       continue;
     }
+    // Every fetch is of the file as it is now: the first one takes the
+    // baseline, a later one drops what a changed file left behind.
+    DropReadAheadIfChanged();
     size_t remaining = want_total - total;
     if (remaining >= readahead) {
       size_t got = FetchInto(out + total, remaining, file_position);
@@ -131,6 +176,7 @@ int64_t SSHFSFileHandle::ReadBuffered(void *buffer, int64_t nr_bytes) {
       break;
     }
   }
+  ra_served_end = std::max<idx_t>(ra_served_end, file_position);
   return static_cast<int64_t>(total);
 }
 

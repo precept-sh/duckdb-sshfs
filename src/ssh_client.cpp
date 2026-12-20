@@ -380,8 +380,9 @@ void SSHClient::Authenticate() {
     rc = libssh2_userauth_publickey_fromfile(session, params.username.c_str(),
                                              public_key.c_str(),
                                              params.key_path.c_str(),
-                                             nullptr // No passphrase
-    );
+                                             params.passphrase.empty()
+                                                 ? nullptr
+                                                 : params.passphrase.c_str());
 
     if (rc == 0) {
       SSHFS_LOG("  [AUTH] Public key authentication succeeded");
