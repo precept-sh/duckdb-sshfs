@@ -40,6 +40,10 @@ struct SSHConnectionParams {
   // Upload performance tuning
   size_t chunk_size = 50 * 1024 * 1024; // 50MB default chunk size
   size_t max_concurrent_uploads = 2;    // Conservative for SFTP
+
+  // Read performance tuning. libssh2 keeps 4x the size of a read call in flight (capped at 8 MiB), so a read is limited
+  // to that much per round trip: 256 KiB calls hold 1 MiB, 2 MiB calls 8 MiB.
+  size_t read_call_size = 2 * 1024 * 1024;
 };
 
 class SSHClient {

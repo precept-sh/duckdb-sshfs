@@ -1,0 +1,84 @@
+# name: test/sql/sshfs/sshfs_read_call.test
+# description: The size of one libssh2 read call (sshfs_read_call_kb) changes how a file is fetched, never what it holds
+# group: [sshfs]
+
+require sshfs
+
+require-env SSHFS_TEST_SERVER_AVAILABLE 1
+
+require-env SSHFS_TEST_USERNAME
+
+require-env SSHFS_TEST_PORT
+
+# Override default behaviour of skipping errors
+set ignore_error_messages
+
+statement ok
+CREATE SECRET sshfs_read_call_test (
+    TYPE SSH,
+    USERNAME '${SSHFS_TEST_USERNAME}',
+    KEY_PATH 'scripts/test-ssh-key',
+    PORT ${SSHFS_TEST_PORT}
+);
+
+# 9.5 MB (9527792 bytes): more than the 4 MiB read-ahead window, so reads cross a window boundary
+statement ok
+COPY (SELECT range AS id, 'row ' || range::VARCHAR AS name, repeat('x', 20) AS pad FROM range(250000)) TO 'sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/read_call_test.csv' (HEADER, DELIMITER ',');
+
+query I
+SELECT current_setting('sshfs_read_call_kb');
+----
+2048
+
+# The default call size (2 MiB)
+query II
+SELECT count(*), sum(id) FROM read_csv('sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/read_call_test.csv');
+----
+250000	31249875000
+
+# A call far smaller than the read-ahead window: each window is many calls, the bytes are the same
+statement ok
+SET sshfs_read_call_kb = 16;
+
+query II
+SELECT count(*), sum(id) FROM read_csv('sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/read_call_test.csv');
+----
+250000	31249875000
+
+# A call size that does not divide the window or the file
+statement ok
+SET sshfs_read_call_kb = 1000;
+
+query II
+SELECT count(*), sum(id) FROM read_csv('sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/read_call_test.csv');
+----
+250000	31249875000
+
+# Out-of-range values are clamped (0 reads in 4 KiB calls, 1 GiB in 8 MiB calls), not refused
+statement ok
+SET sshfs_read_call_kb = 0;
+
+query II
+SELECT count(*), sum(id) FROM read_csv('sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/read_call_test.csv');
+----
+250000	31249875000
+
+statement ok
+SET sshfs_read_call_kb = 1048576;
+
+query II
+SELECT count(*), sum(id) FROM read_csv('sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/read_call_test.csv');
+----
+250000	31249875000
+
+# A direct read of the whole file as bytes, in 64 KiB calls: the same bytes as the server holds
+statement ok
+SET sshfs_read_call_kb = 64;
+
+query I
+SELECT size FROM read_blob('sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/read_call_test.csv');
+----
+9527792
+
+statement ok
+DROP SECRET sshfs_read_call_test;

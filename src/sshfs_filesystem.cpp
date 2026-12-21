@@ -565,6 +565,14 @@ SSHConnectionParams SSHFSFileSystem::ParseURL(const string &path,
       }
     }
 
+    if (FileOpener::TryGetCurrentSetting(opener, "sshfs_read_call_kb", value)) {
+      // 4 KiB to 8 MiB: libssh2 puts no more than 8 MiB in flight anyway
+      params.read_call_size =
+          std::min<size_t>(std::max<int64_t>(value.GetValue<int64_t>(), 4),
+                           8 * 1024) *
+          1024;
+    }
+
     if (FileOpener::TryGetCurrentSetting(opener, "sshfs_strict_crypto",
                                          value)) {
       params.strict_crypto = value.GetValue<bool>();

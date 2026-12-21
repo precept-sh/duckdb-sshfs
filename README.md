@@ -240,6 +240,7 @@ ssh-add ~/.ssh/your_key
 - `sshfs_max_concurrent_uploads`: Max parallel chunk uploads (default: 2)
 - `ssh_keepalive`: Keepalive interval in seconds, 0 to disable (default: 60)
 - `sshfs_strict_crypto`: Restrict SSH to non-NIST algorithms only (default: false)
+- `sshfs_read_call_kb`: Size in KiB of one libssh2 read call, 4 to 8192 (default: 2048). libssh2 keeps four calls in flight, so a read carries 4x this per round trip (at most 8 MiB); the old 256 KiB calls carried 1 MiB, which on a 24 ms link is about 33 MB/s per file
 - `sshfs_debug_logging`: Enable debug logging (default: false)
 - `sshfs_tee`: Register a local copy that the first read of a remote file writes as it goes (see below)
 

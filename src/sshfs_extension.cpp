@@ -88,6 +88,13 @@ static void LoadInternal(ExtensionLoader &loader) {
       LogicalType::BIGINT, Value::BIGINT(2));
 
   config.AddExtensionOption(
+      "sshfs_read_call_kb",
+      "Size in KiB of one libssh2 read call (default: 2048). libssh2 keeps 4x "
+      "this in flight (at most 8 MiB), so a bigger call moves more bytes per "
+      "round trip on a long link; 2048 is the most that helps.",
+      LogicalType::BIGINT, Value::BIGINT(2048));
+
+  config.AddExtensionOption(
       "ssh_keepalive",
       "SSH keepalive interval in seconds (default: 60, set to 0 to disable). "
       "Prevents idle connection timeouts and improves performance.",
