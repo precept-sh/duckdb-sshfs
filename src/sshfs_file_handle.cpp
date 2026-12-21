@@ -7,9 +7,104 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <sstream>
 #include <thread>
 
 namespace duckdb {
+
+namespace {
+
+// The tee's copy, as the prefetcher sees it.
+class TeePrefetchSink final : public PrefetchSink {
+public:
+  explicit TeePrefetchSink(TeeCopy &tee) : tee(tee) {}
+  uint64_t Size() override { return tee.size; }
+  uint64_t CoveredEnd(uint64_t offset) override { return tee.CoveredEnd(offset); }
+  uint64_t NextCoveredStart(uint64_t offset) override { return tee.NextCoveredStart(offset); }
+  void Record(const char *src, size_t n, uint64_t offset) override { tee.Record(src, n, offset); }
+  bool IsComplete() override { return tee.IsComplete(); }
+
+private:
+  TeeCopy &tee;
+};
+
+// One prefetch connection: its own SSH session (a login of its own) and a read handle kept open on the file.
+class SFTPPrefetchSource final : public PrefetchSource {
+public:
+  SFTPPrefetchSource(SSHConnectionParams params_p, std::string path_p, idx_t size_p, bool check_mtime_p,
+                     uint64_t mtime_p)
+      : params(std::move(params_p)), path(std::move(path_p)), size(size_p), check_mtime(check_mtime_p),
+        mtime(mtime_p) {}
+
+  void Open() override {
+    client = std::make_shared<SSHClient>(params);
+    client->Connect();
+    // The file must be the one the copy began from; the handle's own fetches check it again as they go.
+    auto attrs = client->GetFileStats(path);
+    if ((attrs.flags & LIBSSH2_SFTP_ATTR_SIZE) && attrs.filesize != size) {
+      throw PrefetchFatalError(path + " changed on the server while its local copy was being written: it had " +
+                               std::to_string(size) + " bytes and has " + std::to_string(attrs.filesize));
+    }
+    if (check_mtime && (attrs.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) && attrs.mtime != mtime) {
+      throw PrefetchFatalError(path + " changed on the server while its local copy was being written (its "
+                                      "modification time moved)");
+    }
+    SSHClient::SFTPLease lease(*client);
+    handle = libssh2_sftp_open(lease.Get(), path.c_str(), LIBSSH2_FXF_READ, 0);
+    if (!handle) {
+      throw IOException("Failed to open remote file for reading: %s (SFTP error %d)", path.c_str(),
+                        static_cast<int>(libssh2_sftp_last_error(lease.Get())));
+    }
+    pos = 0;
+  }
+
+  size_t Read(char *dst, size_t n, uint64_t offset, uint64_t range_end) override {
+    SSHClient::SFTPLease lease(*client);
+    if (pos != offset) {
+      libssh2_sftp_seek64(handle, offset);
+      pos = offset;
+    }
+    // libssh2 asks for 4x the call size beyond the bytes it has returned. Near the end of the chunk the call shrinks, so
+    // that read-ahead stops at the chunk's end: the next chunk is another connection's.
+    const size_t max_call = std::min<size_t>(std::max<size_t>(params.read_call_size, 4096), 1024 * 1024);
+    size_t total = 0;
+    while (total < n) {
+      const uint64_t left = range_end > offset + total ? range_end - (offset + total) : 0;
+      const size_t call = std::min<size_t>(n - total, std::max<size_t>(std::min<size_t>(left / 4, max_call), 32 * 1024));
+      ssize_t got = libssh2_sftp_read(handle, dst + total, call);
+      if (got < 0) {
+        throw IOException("Failed to read from SFTP file: %s (libssh2 error: %zd)", path.c_str(), got);
+      }
+      if (got == 0) {
+        break;
+      }
+      total += static_cast<size_t>(got);
+      pos += static_cast<size_t>(got);
+    }
+    return total;
+  }
+
+  void Close() override {
+    // The read handle dies with its session.
+    handle = nullptr;
+    if (client) {
+      client->Disconnect();
+      client.reset();
+    }
+  }
+
+private:
+  SSHConnectionParams params;
+  std::string path;
+  idx_t size;
+  bool check_mtime;
+  uint64_t mtime;
+  std::shared_ptr<SSHClient> client;
+  LIBSSH2_SFTP_HANDLE *handle = nullptr;
+  uint64_t pos = 0;
+};
+
+} // namespace
 
 SSHFSFileHandle::SSHFSFileHandle(FileSystem &file_system, std::string path,
                                  FileOpenFlags flags,
@@ -48,9 +143,9 @@ void SSHFSFileHandle::CloseReadHandle() {
   }
 }
 
-// Read n bytes at offset through the kept-open handle, in 256 KiB
-// libssh2 reads like the stock path. Returns fewer than n only at EOF.
-size_t SSHFSFileHandle::FetchInto(char *dst, size_t n, idx_t offset) {
+// Read n bytes at offset through the kept-open handle, in libssh2 reads of
+// read_call_size bytes (sshfs_read_call_kb). Returns fewer than n only at EOF.
+size_t SSHFSFileHandle::FetchRemote(char *dst, size_t n, idx_t offset, bool bounded) {
   const int MAX_RETRIES = 5;
   for (int attempt = 0;; attempt++) {
     try {
@@ -72,11 +167,17 @@ size_t SSHFSFileHandle::FetchInto(char *dst, size_t n, idx_t offset) {
         libssh2_sftp_seek64(read_handle, offset);
         read_handle_pos = offset;
       }
-      const size_t CHUNK_SIZE = 262144;
+      // libssh2 keeps 4x the call size in flight (sftp.c, capped at 8 MiB),
+      // so the call size sets how much one round trip carries.
+      const size_t call_size = std::max<size_t>(connection_params.read_call_size, 4096);
       size_t total_read = 0;
       while (total_read < n) {
+        // A bounded fetch keeps libssh2's read-ahead (4x the call) inside the range: past it is another connection's.
+        const size_t call =
+            bounded ? std::max(std::min<size_t>(32 * 1024, call_size), std::min((n - total_read) / 4, call_size))
+                    : call_size;
         ssize_t nread = libssh2_sftp_read(read_handle, dst + total_read,
-                                          std::min(n - total_read, CHUNK_SIZE));
+                                          std::min(n - total_read, call));
         if (nread < 0) {
           if (nread == LIBSSH2_ERROR_TIMEOUT || nread == LIBSSH2_ERROR_SOCKET_DISCONNECT ||
               nread == LIBSSH2_ERROR_SOCKET_SEND || nread == LIBSSH2_ERROR_SOCKET_RECV) {
@@ -118,6 +219,16 @@ void SSHFSFileHandle::DropReadAheadIfChanged() {
     return; // The fetch reports a file that cannot be read.
   }
   ra_checked_at = std::chrono::steady_clock::now();
+  // A copy is the file it was begun from: a file that is not that size any
+  // more would be spliced into it, so the read fails instead (the next run
+  // copies the file as it is then).
+  if (tee && (now.flags & LIBSSH2_SFTP_ATTR_SIZE) &&
+      now.filesize != tee->size) {
+    throw IOException("%s changed on the server while its local copy was being "
+                      "written: it had %llu bytes and has %llu",
+                      path, static_cast<unsigned long long>(tee->size),
+                      static_cast<unsigned long long>(now.filesize));
+  }
   if (!ra_stats_taken) {
     ra_stats = now;
     ra_stats_taken = true;
@@ -130,6 +241,11 @@ void SSHFSFileHandle::DropReadAheadIfChanged() {
   if (!size_changed && !time_changed) {
     return;
   }
+  if (tee) {
+    throw IOException("%s changed on the server while its local copy was being "
+                      "written (its modification time moved)",
+                      path);
+  }
   SSHFS_LOG("  [READ] " << path << " changed on the server: dropping the "
                        << "read-ahead buffer and the read handle");
   CloseReadHandle();
@@ -139,8 +255,152 @@ void SSHFSFileHandle::DropReadAheadIfChanged() {
   stats_cached = true;
 }
 
+// With a tee, the bytes a read needs come from the copy where it holds them
+// and from the remote where it does not; each range fetched is written into
+// the copy at its offset before it is used. The read-ahead buffer and a direct
+// read both fetch through here, so every range fetched is held.
+//
+// Once a big file is being read in order (a chunk's worth in a row), helper
+// connections fetch the chunks ahead of the reader into the copy (see
+// sshfs_prefetch.hpp). The reader then takes what the copy holds, waits for a
+// chunk a helper has, and fetches a chunk itself only when no helper has it.
+size_t SSHFSFileHandle::FetchInto(char *dst, size_t n, idx_t offset) {
+  if (!tee) {
+    return FetchRemote(dst, n, offset);
+  }
+  size_t total = 0;
+  while (total < n && offset + total < tee->size) {
+    idx_t at = offset + total;
+    if (at != seq_end) {
+      // A seek: the run of sequential reads starts again, and the helpers wait for the next one.
+      seq_run = 0;
+      if (prefetcher) {
+        prefetcher->Pause();
+      }
+    }
+    idx_t held_to = tee->CoveredEnd(at);
+    if (held_to > at) {
+      size_t m = static_cast<size_t>(std::min<idx_t>(n - total, held_to - at));
+      tee->ReadLocal(dst + total, m, at);
+      total += m;
+      seq_end = at + m;
+      seq_run += m;
+      continue;
+    }
+    size_t want = static_cast<size_t>(
+        std::min<idx_t>(n - total, tee->NextCoveredStart(at) - at));
+    bool bounded = false;
+    if (PrefetchWanted(at)) {
+      idx_t fetch_end = 0;
+      try {
+        if (prefetcher->Acquire(at, fetch_end) == SFTPPrefetcher::Need::Covered) {
+          continue;
+        }
+      } catch (const std::runtime_error &e) {
+        throw IOException("%s: %s", path, e.what());
+      }
+      want = static_cast<size_t>(std::min<idx_t>(want, fetch_end - at));
+      bounded = true;
+    } else if (!prefetcher && PrefetchEligible()) {
+      // A direct read of many chunks (DuckDB asks for 32 MB at a time) is fetched up to the point that starts the
+      // helpers, not all at once.
+      want = std::min<size_t>(want, connection_params.prefetch_chunk_size - seq_run);
+    }
+    size_t got = FetchRemote(dst + total, want, at, bounded);
+    if (got == 0) {
+      throw IOException("%s is shorter than the %llu bytes it had when its copy "
+                        "began",
+                        path, static_cast<unsigned long long>(tee->size));
+    }
+    tee->Record(dst + total, got, at);
+    total += got;
+    seq_end = at + got;
+    seq_run += got;
+  }
+  return total;
+}
+
+// A big file read in order is prefetched. The run of reads that decides it is a chunk long, so a sniffing read that
+// stops, or a seeking reader (a footer, a zip's directory), starts no connections.
+bool SSHFSFileHandle::PrefetchEligible() const {
+  return connection_params.prefetch_sessions > 0 && !prefetch_closed &&
+         tee->size >= connection_params.prefetch_min_size;
+}
+
+bool SSHFSFileHandle::PrefetchWanted(idx_t at) {
+  if (!PrefetchEligible() || seq_run < connection_params.prefetch_chunk_size) {
+    return false;
+  }
+  if (!prefetcher) {
+    StartPrefetch();
+  }
+  return true;
+}
+
+void SSHFSFileHandle::StartPrefetch() {
+  // Extra logins fail fast: a server that refuses them leaves the reader with fewer connections, not a long wait.
+  auto params = connection_params;
+  params.max_retries = 1;
+  params.initial_retry_delay_ms = 200;
+  params.timeout_seconds = std::min(params.timeout_seconds, 60);
+
+  PrefetchConfig config;
+  config.sessions = params.prefetch_sessions;
+  config.chunk_size = params.prefetch_chunk_size;
+  config.max_attempts = params.prefetch_max_attempts;
+  config.log = [](const std::string &message) { SSHFS_LOG("  [PREFETCH] " << message); };
+
+  const bool check_mtime = ra_stats_taken && (ra_stats.flags & LIBSSH2_SFTP_ATTR_ACMODTIME);
+  const uint64_t mtime = ra_stats.mtime;
+  const idx_t size = tee->size;
+  auto remote_path = path;
+  prefetch_sink = make_uniq<TeePrefetchSink>(*tee);
+  prefetcher = make_uniq<SFTPPrefetcher>(
+      config, *prefetch_sink, [params, remote_path, size, check_mtime, mtime]() {
+        return std::unique_ptr<PrefetchSource>(
+            new SFTPPrefetchSource(params, remote_path, size, check_mtime, mtime));
+      });
+  prefetcher->Pause(); // the first Acquire puts the window at the reader
+  prefetcher->Start();
+  SSHFS_LOG("  [PREFETCH] " << path << ": " << config.sessions << " sessions, "
+                            << config.chunk_size / 1024 << " KiB chunks");
+}
+
+// Stops the helpers and closes their connections: a read that ends early does not download the rest.
+void SSHFSFileHandle::StopPrefetch(idx_t reader_position) {
+  if (!prefetcher) {
+    return;
+  }
+  auto stats = prefetcher->Stop(reader_position);
+  std::ostringstream per_session;
+  for (auto bytes : stats.bytes_per_session) {
+    per_session << ' ' << bytes;
+  }
+  SSHFS_LOG("  [PREFETCH] " << path << " closed: " << stats.sessions_connected << "/" << stats.sessions_started
+                            << " sessions connected, bytes per session:" << per_session.str()
+                            << ", reader stalls " << stats.reader_stalls << ", retries " << stats.retries
+                            << ", held past the reader " << stats.overshoot << " bytes");
+  prefetcher.reset();
+  prefetch_sink.reset();
+  prefetch_closed = true; // not started again by a late read of a closed handle
+}
+
+int64_t SSHFSFileHandle::ReadAt(void *buffer, int64_t nr_bytes, idx_t location) {
+  if (readahead > 0 && nr_bytes > 0 && buffer && ssh_client) {
+    std::lock_guard<std::mutex> guard(ra_mutex);
+    file_position = location;
+    return ReadBufferedLocked(buffer, nr_bytes);
+  }
+  Seek(location);
+  return Read(buffer, nr_bytes);
+}
+
 int64_t SSHFSFileHandle::ReadBuffered(void *buffer, int64_t nr_bytes) {
   std::lock_guard<std::mutex> guard(ra_mutex);
+  return ReadBufferedLocked(buffer, nr_bytes);
+}
+
+int64_t SSHFSFileHandle::ReadBufferedLocked(void *buffer, int64_t nr_bytes) {
   char *out = static_cast<char *>(buffer);
   size_t total = 0;
   const size_t want_total = static_cast<size_t>(nr_bytes);
@@ -190,6 +450,8 @@ SSHFSFileHandle::~SSHFSFileHandle() {
 
 void SSHFSFileHandle::Close() {
   auto close_start = std::chrono::steady_clock::now();
+
+  StopPrefetch(seq_end);
 
   // Only the read-ahead path keeps a read handle open
   CloseReadHandle();
@@ -355,8 +617,8 @@ int64_t SSHFSFileHandle::Read(void *buffer, int64_t nr_bytes) {
       // Seek to position
       libssh2_sftp_seek64(handle, file_position);
 
-      // Read in chunks (256KB chunks for better network throughput)
-      const size_t CHUNK_SIZE = 262144;
+      // Read in calls of read_call_size (sshfs_read_call_kb)
+      const size_t CHUNK_SIZE = std::max<size_t>(connection_params.read_call_size, 4096);
       size_t total_read = 0;
       char *buf = static_cast<char *>(buffer);
 

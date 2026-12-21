@@ -12,11 +12,46 @@
 
 namespace duckdb {
 
-SSHFSFileSystem::SSHFSFileSystem() {}
+SSHFSFileSystem::SSHFSFileSystem() : local_fs(FileSystem::CreateLocal()) {}
+
+SSHFSFileSystem::~SSHFSFileSystem() { ForgetSSHFSFileSystem(this); }
+
+// The copies registered here, by the name their reads use.
+std::shared_ptr<TeeCopy> SSHFSFileSystem::TeeOf(const string &path) {
+  std::lock_guard<std::mutex> guard(tee_mutex);
+  auto found = tees.find(path);
+  return found == tees.end() ? nullptr : found->second;
+}
+
+void SSHFSFileSystem::RegisterTee(const string &copy_path,
+                                  const string &source_url, idx_t size) {
+  auto copy = std::make_shared<TeeCopy>(copy_path, source_url, size);
+  std::lock_guard<std::mutex> guard(tee_mutex);
+  tees[copy_path] = std::move(copy);
+}
 
 unique_ptr<FileHandle>
 SSHFSFileSystem::OpenFile(const string &path, FileOpenFlags flags,
                           optional_ptr<FileOpener> opener) {
+  if (auto copy = TeeOf(path)) {
+    if (flags.OpenForWriting()) {
+      throw IOException("The local copy %s is read only", path);
+    }
+    // A whole copy is a plain local file: its handle is the local one.
+    if (copy->IsComplete()) {
+      return local_fs->OpenFile(path, flags, opener);
+    }
+    auto params = ParseURL(copy->source_url, opener.get());
+    auto client = GetOrCreateClient(copy->source_url, opener.get());
+    if (!client->IsConnected()) {
+      client->Connect();
+    }
+    auto handle =
+        make_uniq<SSHFSFileHandle>(*this, path, flags, client, params);
+    handle->SetTee(copy);
+    return std::move(handle);
+  }
+
   // Parse URL and get connection parameters
   auto params = ParseURL(path, opener.get());
 
@@ -53,8 +88,7 @@ int64_t SSHFSFileSystem::Read(FileHandle &handle, void *buffer,
 void SSHFSFileSystem::Read(FileHandle &handle, void *buffer, int64_t nr_bytes,
                            idx_t location) {
   auto &sshfs_handle = dynamic_cast<SSHFSFileHandle &>(handle);
-  sshfs_handle.Seek(location);
-  sshfs_handle.Read(buffer, nr_bytes);
+  sshfs_handle.ReadAt(buffer, nr_bytes, location);
 }
 
 void SSHFSFileSystem::Seek(FileHandle &handle, idx_t location) {
@@ -95,6 +129,9 @@ void SSHFSFileSystem::FileSync(FileHandle &handle) {
 
 bool SSHFSFileSystem::FileExists(const string &filename,
                                  optional_ptr<FileOpener> opener) {
+  if (TeeOf(filename)) {
+    return true;
+  }
   try {
     auto params = ParseURL(filename, opener.get());
     SSHFS_LOG("  [EXISTS] Checking if file exists: " << filename);
@@ -206,7 +243,8 @@ vector<OpenFileInfo> SSHFSFileSystem::Glob(const string &path,
 }
 
 bool SSHFSFileSystem::CanHandleFile(const string &fpath) {
-  return StringUtil::StartsWith(fpath, "sshfs://") ||
+  return TeeOf(fpath) != nullptr ||
+         StringUtil::StartsWith(fpath, "sshfs://") ||
          StringUtil::StartsWith(fpath, "ssh://") ||
          StringUtil::StartsWith(fpath, "sftp://");
 }
@@ -227,6 +265,11 @@ timestamp_t SSHFSFileSystem::GetLastModifiedTime(FileHandle &handle) {
 
 int64_t SSHFSFileSystem::GetFileSize(FileHandle &handle) {
   auto &sshfs_handle = dynamic_cast<SSHFSFileHandle &>(handle);
+
+  // A copy has the size its file had when it began: the reads it serves are that long.
+  if (sshfs_handle.GetTee()) {
+    return static_cast<int64_t>(sshfs_handle.GetTee()->size);
+  }
 
   // Ensure client is connected before getting file stats
   auto client = sshfs_handle.GetClient();
@@ -520,6 +563,42 @@ SSHConnectionParams SSHFSFileSystem::ParseURL(const string &path,
         params.max_concurrent_uploads =
             static_cast<size_t>(value.GetValue<int64_t>());
       }
+    }
+
+    if (FileOpener::TryGetCurrentSetting(opener, "sshfs_read_call_kb", value)) {
+      // 4 KiB to 8 MiB: libssh2 puts no more than 8 MiB in flight anyway
+      params.read_call_size =
+          std::min<size_t>(std::max<int64_t>(value.GetValue<int64_t>(), 4),
+                           8 * 1024) *
+          1024;
+    }
+
+    if (FileOpener::TryGetCurrentSetting(opener, "sshfs_prefetch_sessions",
+                                         value)) {
+      params.prefetch_sessions =
+          ClampPrefetchSessions(value.GetValue<int64_t>());
+    }
+
+    if (FileOpener::TryGetCurrentSetting(opener, "sshfs_prefetch_min_size_mb",
+                                         value)) {
+      params.prefetch_min_size =
+          static_cast<size_t>(std::max<int64_t>(value.GetValue<int64_t>(), 0)) *
+          1024 * 1024;
+    }
+
+    if (FileOpener::TryGetCurrentSetting(opener, "sshfs_prefetch_chunk_kb",
+                                         value)) {
+      // 64 KiB to 1 GiB
+      params.prefetch_chunk_size =
+          static_cast<size_t>(std::min<int64_t>(
+              std::max<int64_t>(value.GetValue<int64_t>(), 64), 1024 * 1024)) *
+          1024;
+    }
+
+    if (FileOpener::TryGetCurrentSetting(opener, "sshfs_prefetch_attempts",
+                                         value)) {
+      params.prefetch_max_attempts = static_cast<int>(
+          std::min<int64_t>(std::max<int64_t>(value.GetValue<int64_t>(), 1), 20));
     }
 
     if (FileOpener::TryGetCurrentSetting(opener, "sshfs_strict_crypto",
