@@ -48,8 +48,8 @@ void SSHFSFileHandle::CloseReadHandle() {
   }
 }
 
-// Read n bytes at offset through the kept-open handle, in 256 KiB
-// libssh2 reads like the stock path. Returns fewer than n only at EOF.
+// Read n bytes at offset through the kept-open handle, in libssh2 reads of
+// read_call_size bytes (sshfs_read_call_kb). Returns fewer than n only at EOF.
 size_t SSHFSFileHandle::FetchInto(char *dst, size_t n, idx_t offset) {
   const int MAX_RETRIES = 5;
   for (int attempt = 0;; attempt++) {
@@ -72,11 +72,13 @@ size_t SSHFSFileHandle::FetchInto(char *dst, size_t n, idx_t offset) {
         libssh2_sftp_seek64(read_handle, offset);
         read_handle_pos = offset;
       }
-      const size_t CHUNK_SIZE = 262144;
+      // libssh2 keeps 4x the call size in flight (sftp.c, capped at 8 MiB),
+      // so the call size sets how much one round trip carries.
+      const size_t call_size = std::max<size_t>(connection_params.read_call_size, 4096);
       size_t total_read = 0;
       while (total_read < n) {
         ssize_t nread = libssh2_sftp_read(read_handle, dst + total_read,
-                                          std::min(n - total_read, CHUNK_SIZE));
+                                          std::min(n - total_read, call_size));
         if (nread < 0) {
           if (nread == LIBSSH2_ERROR_TIMEOUT || nread == LIBSSH2_ERROR_SOCKET_DISCONNECT ||
               nread == LIBSSH2_ERROR_SOCKET_SEND || nread == LIBSSH2_ERROR_SOCKET_RECV) {
@@ -355,8 +357,8 @@ int64_t SSHFSFileHandle::Read(void *buffer, int64_t nr_bytes) {
       // Seek to position
       libssh2_sftp_seek64(handle, file_position);
 
-      // Read in chunks (256KB chunks for better network throughput)
-      const size_t CHUNK_SIZE = 262144;
+      // Read in calls of read_call_size (sshfs_read_call_kb)
+      const size_t CHUNK_SIZE = std::max<size_t>(connection_params.read_call_size, 4096);
       size_t total_read = 0;
       char *buf = static_cast<char *>(buffer);
 
