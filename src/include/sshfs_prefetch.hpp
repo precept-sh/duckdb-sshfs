@@ -59,6 +59,14 @@ public:
   using std::runtime_error::runtime_error;
 };
 
+// The most helper sessions asked for. 16 sessions got past a server's MaxStartups but ran 10-16% slower than 4 to 8.
+constexpr int64_t MAX_PREFETCH_SESSIONS = 8;
+
+// The sshfs_prefetch_sessions setting as a session count: 0 (off) to MAX_PREFETCH_SESSIONS.
+inline size_t ClampPrefetchSessions(int64_t requested) {
+  return static_cast<size_t>(requested < 0 ? 0 : requested > MAX_PREFETCH_SESSIONS ? MAX_PREFETCH_SESSIONS : requested);
+}
+
 struct PrefetchConfig {
   size_t sessions = 4;                   // helper connections
   uint64_t chunk_size = 8u << 20;        // the unit helpers claim; the reader's own fetches stay inside one

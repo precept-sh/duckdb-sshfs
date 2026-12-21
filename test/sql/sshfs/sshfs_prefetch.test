@@ -91,7 +91,7 @@ SELECT count(*), sum(id) FROM read_csv('__TEST_DIR__/prefetch_two.csv');
 ----
 250000	31249875000
 
-# More sessions than a server will log in at once: the ones it refuses are dropped, the read is the same.
+# More sessions than the limit of 8 (clamped to 8): the read is the same.
 statement ok
 SET sshfs_prefetch_sessions = 16;
 

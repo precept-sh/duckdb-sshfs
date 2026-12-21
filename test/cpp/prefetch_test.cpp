@@ -528,6 +528,17 @@ static void TestReaderWaitsForHelper() {
   CHECK(stats.reader_stalls >= 1);
 }
 
+// The setting's range: 0 (off) to 8; a negative value is off and a larger one is the limit.
+static void TestSessionClamp() {
+  CHECK(ClampPrefetchSessions(-5) == 0);
+  CHECK(ClampPrefetchSessions(0) == 0);
+  CHECK(ClampPrefetchSessions(4) == 4);
+  CHECK(ClampPrefetchSessions(8) == 8);
+  CHECK(ClampPrefetchSessions(9) == 8);
+  CHECK(ClampPrefetchSessions(16) == 8);
+  CHECK(ClampPrefetchSessions(1000000) == 8);
+}
+
 int main() {
   const std::pair<const char *, void (*)()> tests[] = {
       {"ordering", TestOrdering},
@@ -542,6 +553,7 @@ int main() {
       {"held ranges are not refetched", TestHeldRangesAreNotRefetched},
       {"pause and seek", TestPauseAndSeek},
       {"reader waits for helper", TestReaderWaitsForHelper},
+      {"session clamp", TestSessionClamp},
   };
   for (const auto &test : tests) {
     const auto start = std::chrono::steady_clock::now();

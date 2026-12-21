@@ -241,7 +241,7 @@ ssh-add ~/.ssh/your_key
 - `ssh_keepalive`: Keepalive interval in seconds, 0 to disable (default: 60)
 - `sshfs_strict_crypto`: Restrict SSH to non-NIST algorithms only (default: false)
 - `sshfs_read_call_kb`: Size in KiB of one libssh2 read call, 4 to 8192 (default: 2048). libssh2 keeps four calls in flight, so a read carries 4x this per round trip (at most 8 MiB); the old 256 KiB calls carried 1 MiB, which on a 24 ms link is about 33 MB/s per file
-- `sshfs_prefetch_sessions`: Extra SFTP connections that prefetch a big file into its tee copy, 0 to turn prefetch off (default: 4, at most 16)
+- `sshfs_prefetch_sessions`: Extra SFTP connections that prefetch a big file into its tee copy, 0 to turn prefetch off (default: 4, at most 8: more connections got past a server's login limit but ran slower)
 - `sshfs_prefetch_min_size_mb`: Smallest file, in MB, that is prefetched (default: 64)
 - `sshfs_prefetch_chunk_kb`: Size in KiB of the range one prefetch connection fetches at a time, 64 or more (default: 8192)
 - `sshfs_prefetch_attempts`: Tries of one prefetch chunk, each on a fresh connection, before the read fails (default: 3)

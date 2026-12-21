@@ -575,8 +575,8 @@ SSHConnectionParams SSHFSFileSystem::ParseURL(const string &path,
 
     if (FileOpener::TryGetCurrentSetting(opener, "sshfs_prefetch_sessions",
                                          value)) {
-      params.prefetch_sessions = static_cast<size_t>(
-          std::min<int64_t>(std::max<int64_t>(value.GetValue<int64_t>(), 0), 16));
+      params.prefetch_sessions =
+          ClampPrefetchSessions(value.GetValue<int64_t>());
     }
 
     if (FileOpener::TryGetCurrentSetting(opener, "sshfs_prefetch_min_size_mb",
