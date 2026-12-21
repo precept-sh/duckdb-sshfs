@@ -44,6 +44,12 @@ struct SSHConnectionParams {
   // Read performance tuning. libssh2 keeps 4x the size of a read call in flight (capped at 8 MiB), so a read is limited
   // to that much per round trip: 256 KiB calls hold 1 MiB, 2 MiB calls 8 MiB.
   size_t read_call_size = 2 * 1024 * 1024;
+
+  // Parallel prefetch of a large file into a tee's copy (sshfs_prefetch.hpp)
+  size_t prefetch_sessions = 4;                     // extra connections that fetch ahead of the reader (0 = off)
+  size_t prefetch_min_size = 64 * 1024 * 1024;      // only files this big or bigger
+  size_t prefetch_chunk_size = 8 * 1024 * 1024;     // the unit one connection fetches at a time
+  int prefetch_max_attempts = 3;                    // tries of one chunk before the read fails
 };
 
 class SSHClient {

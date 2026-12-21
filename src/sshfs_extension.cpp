@@ -95,6 +95,32 @@ static void LoadInternal(ExtensionLoader &loader) {
       LogicalType::BIGINT, Value::BIGINT(2048));
 
   config.AddExtensionOption(
+      "sshfs_prefetch_sessions",
+      "Extra SFTP connections that fetch a large file ahead of the reader into "
+      "its tee copy (default: 4, 0 turns prefetch off). A server that refuses "
+      "a login gets fewer, down to none.",
+      LogicalType::BIGINT, Value::BIGINT(4));
+
+  config.AddExtensionOption(
+      "sshfs_prefetch_min_size_mb",
+      "Smallest file in MB that is prefetched (default: 64): each connection "
+      "costs about 20 round trips to open.",
+      LogicalType::BIGINT, Value::BIGINT(64));
+
+  config.AddExtensionOption(
+      "sshfs_prefetch_chunk_kb",
+      "Size in KiB of the range one prefetch connection fetches at a time "
+      "(default: 8192). The window ahead of the reader is a few chunks, so "
+      "this bounds what a read that stops early has fetched past it.",
+      LogicalType::BIGINT, Value::BIGINT(8192));
+
+  config.AddExtensionOption(
+      "sshfs_prefetch_attempts",
+      "Tries of one prefetch chunk, each on a fresh connection, before the "
+      "read fails (default: 3).",
+      LogicalType::BIGINT, Value::BIGINT(3));
+
+  config.AddExtensionOption(
       "ssh_keepalive",
       "SSH keepalive interval in seconds (default: 60, set to 0 to disable). "
       "Prevents idle connection timeouts and improves performance.",

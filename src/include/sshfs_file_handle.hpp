@@ -3,6 +3,7 @@
 #include "duckdb.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "ssh_client.hpp"
+#include "sshfs_prefetch.hpp"
 #include "sshfs_tee.hpp"
 #include <atomic>
 #include <chrono>
@@ -125,12 +126,24 @@ private:
   std::chrono::steady_clock::time_point ra_checked_at;
   void DropReadAheadIfChanged();
   std::shared_ptr<TeeCopy> tee;
+  // Parallel prefetch into the tee's copy (sshfs_prefetch.hpp): started once the reads of a big file are sequential,
+  // stopped when the handle closes. The sink is declared first so it outlives the prefetcher.
+  std::unique_ptr<PrefetchSink> prefetch_sink;
+  std::unique_ptr<SFTPPrefetcher> prefetcher;
+  bool prefetch_closed = false;
+  idx_t seq_end = 0; // where the last range served ended
+  idx_t seq_run = 0; // bytes served in a row up to seq_end
+  bool PrefetchEligible() const;
+  bool PrefetchWanted(idx_t at);
+  void StartPrefetch();
+  void StopPrefetch(idx_t reader_position);
   int64_t ReadBuffered(void *buffer, int64_t nr_bytes);
   int64_t ReadBufferedLocked(void *buffer, int64_t nr_bytes);
   // `n` bytes at `offset` as a read gets them: from the tee's copy where it
   // holds them, else from the remote (written into the copy).
   size_t FetchInto(char *dst, size_t n, idx_t offset);
-  size_t FetchRemote(char *dst, size_t n, idx_t offset);
+  // `bounded`: the caller wants [offset, offset + n) and nothing past it, so the libssh2 read-ahead is kept inside it.
+  size_t FetchRemote(char *dst, size_t n, idx_t offset, bool bounded = false);
   void CloseReadHandle();
 
   void FlushChunk();

@@ -573,6 +573,34 @@ SSHConnectionParams SSHFSFileSystem::ParseURL(const string &path,
           1024;
     }
 
+    if (FileOpener::TryGetCurrentSetting(opener, "sshfs_prefetch_sessions",
+                                         value)) {
+      params.prefetch_sessions = static_cast<size_t>(
+          std::min<int64_t>(std::max<int64_t>(value.GetValue<int64_t>(), 0), 16));
+    }
+
+    if (FileOpener::TryGetCurrentSetting(opener, "sshfs_prefetch_min_size_mb",
+                                         value)) {
+      params.prefetch_min_size =
+          static_cast<size_t>(std::max<int64_t>(value.GetValue<int64_t>(), 0)) *
+          1024 * 1024;
+    }
+
+    if (FileOpener::TryGetCurrentSetting(opener, "sshfs_prefetch_chunk_kb",
+                                         value)) {
+      // 64 KiB to 1 GiB
+      params.prefetch_chunk_size =
+          static_cast<size_t>(std::min<int64_t>(
+              std::max<int64_t>(value.GetValue<int64_t>(), 64), 1024 * 1024)) *
+          1024;
+    }
+
+    if (FileOpener::TryGetCurrentSetting(opener, "sshfs_prefetch_attempts",
+                                         value)) {
+      params.prefetch_max_attempts = static_cast<int>(
+          std::min<int64_t>(std::max<int64_t>(value.GetValue<int64_t>(), 1), 20));
+    }
+
     if (FileOpener::TryGetCurrentSetting(opener, "sshfs_strict_crypto",
                                          value)) {
       params.strict_crypto = value.GetValue<bool>();

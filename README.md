@@ -241,6 +241,10 @@ ssh-add ~/.ssh/your_key
 - `ssh_keepalive`: Keepalive interval in seconds, 0 to disable (default: 60)
 - `sshfs_strict_crypto`: Restrict SSH to non-NIST algorithms only (default: false)
 - `sshfs_read_call_kb`: Size in KiB of one libssh2 read call, 4 to 8192 (default: 2048). libssh2 keeps four calls in flight, so a read carries 4x this per round trip (at most 8 MiB); the old 256 KiB calls carried 1 MiB, which on a 24 ms link is about 33 MB/s per file
+- `sshfs_prefetch_sessions`: Extra SFTP connections that prefetch a big file into its tee copy, 0 to turn prefetch off (default: 4, at most 16)
+- `sshfs_prefetch_min_size_mb`: Smallest file, in MB, that is prefetched (default: 64)
+- `sshfs_prefetch_chunk_kb`: Size in KiB of the range one prefetch connection fetches at a time, 64 or more (default: 8192)
+- `sshfs_prefetch_attempts`: Tries of one prefetch chunk, each on a fresh connection, before the read fails (default: 3)
 - `sshfs_debug_logging`: Enable debug logging (default: false)
 - `sshfs_tee`: Register a local copy that the first read of a remote file writes as it goes (see below)
 
@@ -249,6 +253,16 @@ ssh-add ~/.ssh/your_key
 `SET GLOBAL sshfs_tee = '<copy path><TAB><sshfs url><TAB><size>'` registers `<copy path>` as the local copy of the remote file at `<sshfs url>`, which is `<size>` bytes. Nothing is transferred by the `SET`. A read of `<copy path>` (by any connection of the database, with any reader: `read_csv`, `read_parquet`, a compressed or zip file) takes the ranges the copy already holds from the local file and fetches the rest from the remote, writing every range it fetches (the 4 MiB read-ahead windows too) into the copy at its own offset, whatever order the reader asks in. So the first pass over the file costs what a read of the remote costs, and a pass after it costs only the ranges the first did not reach. A first read that stops early (a `LIMIT`, an error) leaves a partial copy that the next read fills in as it reads; a read never sees a short file.
 
 The bytes go to `<copy path>.partial` (0600); each range fetched is also appended to `<copy path>.ranges` as a `<start> <end>` line (half-open). When the ranges cover the whole file, `.partial` is renamed to `<copy path>`: there is no file of that name before that, and once it exists a read of it is a plain local read. Registrations end with the database.
+
+#### Parallel prefetch of a big file
+
+One SFTP stream is limited by the round-trip time, not by the link: it carries a fixed number of bytes per round trip. A read of a file that has a tee copy (above) and is at least `sshfs_prefetch_min_size_mb` (64 MB) long is therefore helped by `sshfs_prefetch_sessions` (4) extra SFTP connections, each its own login. They fetch the chunks of `sshfs_prefetch_chunk_kb` (8 MiB) just ahead of the reader and write them into the copy's sparse `.partial` file at their own offsets; the copy's map of fetched ranges is the high-water mark. The reader takes what the copy holds, waits when a helper has the chunk it needs, and fetches a chunk itself when no helper has it, so the connections only add to what one stream does. A plain, gzip or zip file all read sequentially through the same handle, so all of them gain.
+
+- **When it starts.** After the handle has read one chunk in a row from the remote. A reader that seeks (a Parquet footer, a zip's directory) pauses the helpers until it reads in order again, and a handle that closes after a sniffing read starts nothing.
+- **Window.** The helpers run a few chunks ahead of the reader (at first one per session, growing by one each time the reader catches up, to four per session). Memory holds only the pieces in flight (1 MiB per helper plus libssh2's read-ahead); the bytes ahead of the reader wait on disk, in the copy the run keeps anyway. A read that stops early (a `LIMIT`) has fetched at most that window past where it stopped, and closing the handle stops the helpers and closes their connections.
+- **Servers that refuse.** A login a server refuses (`MaxStartups`, a per-user session cap) just leaves that helper out: the read goes on with the sessions that came up, down to the one connection of before.
+- **Failures.** A chunk whose read fails is tried again on a fresh connection, up to `sshfs_prefetch_attempts` times; then the read fails with the byte range and the last error. A file that changed on the server (size or modification time) fails the read, as the tee already does.
+- **Debugging.** `sshfs_debug_logging` prints, when the handle closes, how many sessions connected, the bytes each fetched, how often the reader waited, the retries, and how far past the reader the helpers had fetched.
 
 #### Strict Crypto Mode
 

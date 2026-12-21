@@ -1,0 +1,149 @@
+# name: test/sql/sshfs/sshfs_prefetch.test
+# description: Parallel prefetch of a big file into its tee copy: the copy is the file whatever the sessions, chunk size or stop
+# group: [sshfs]
+
+require sshfs
+
+require-env SSHFS_TEST_SERVER_AVAILABLE 1
+
+require-env SSHFS_TEST_USERNAME
+
+require-env SSHFS_TEST_PORT
+
+# Override default behaviour of skipping errors
+set ignore_error_messages
+
+statement ok
+CREATE SECRET sshfs_prefetch_test (
+    TYPE SSH,
+    USERNAME '${SSHFS_TEST_USERNAME}',
+    KEY_PATH 'scripts/test-ssh-key',
+    PORT ${SSHFS_TEST_PORT}
+);
+
+# 9527792 bytes, 250000 rows: 38 chunks of 256 KiB
+statement ok
+COPY (SELECT range AS id, 'row ' || range::VARCHAR AS name, repeat('x', 20) AS pad FROM range(250000)) TO 'sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/prefetch_test.csv' (HEADER, DELIMITER ',');
+
+query IIII
+SELECT current_setting('sshfs_prefetch_sessions'), current_setting('sshfs_prefetch_min_size_mb'), current_setting('sshfs_prefetch_chunk_kb'), current_setting('sshfs_prefetch_attempts');
+----
+4	64	8192	3
+
+# Prefetch for every size, in small chunks, so a 9.5 MB file is prefetched.
+statement ok
+SET sshfs_prefetch_min_size_mb = 0;
+
+statement ok
+SET sshfs_prefetch_chunk_kb = 256;
+
+# A first read through the tee with four helper sessions: the rows are all there, and so is every byte of the copy.
+statement ok
+SET GLOBAL sshfs_tee = '__TEST_DIR__/prefetch_whole.csv	sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/prefetch_test.csv	9527792';
+
+query II
+SELECT count(*), sum(id) FROM read_csv('__TEST_DIR__/prefetch_whole.csv');
+----
+250000	31249875000
+
+query I
+SELECT size FROM read_blob('__TEST_DIR__/prefetch_whole.csv');
+----
+9527792
+
+# The copy is the remote file, byte for byte.
+query I
+SELECT (SELECT md5(content) FROM read_blob('__TEST_DIR__/prefetch_whole.csv')) = (SELECT md5(content) FROM read_blob('sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/prefetch_test.csv'));
+----
+true
+
+# A read that stops early (a LIMIT) leaves a partial copy that the next read fills in: never a short file.
+statement ok
+SET GLOBAL sshfs_tee = '__TEST_DIR__/prefetch_early.csv	sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/prefetch_test.csv	9527792';
+
+query I
+SELECT count(*) FROM (SELECT * FROM read_csv('__TEST_DIR__/prefetch_early.csv') LIMIT 10);
+----
+10
+
+query II
+SELECT count(*), sum(id) FROM read_csv('__TEST_DIR__/prefetch_early.csv');
+----
+250000	31249875000
+
+query I
+SELECT size FROM read_blob('__TEST_DIR__/prefetch_early.csv');
+----
+9527792
+
+# Two sessions, and one chunk per read-ahead window.
+statement ok
+SET sshfs_prefetch_sessions = 2;
+
+statement ok
+SET sshfs_prefetch_chunk_kb = 4096;
+
+statement ok
+SET GLOBAL sshfs_tee = '__TEST_DIR__/prefetch_two.csv	sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/prefetch_test.csv	9527792';
+
+query II
+SELECT count(*), sum(id) FROM read_csv('__TEST_DIR__/prefetch_two.csv');
+----
+250000	31249875000
+
+# More sessions than a server will log in at once: the ones it refuses are dropped, the read is the same.
+statement ok
+SET sshfs_prefetch_sessions = 16;
+
+statement ok
+SET sshfs_prefetch_chunk_kb = 64;
+
+statement ok
+SET GLOBAL sshfs_tee = '__TEST_DIR__/prefetch_many.csv	sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/prefetch_test.csv	9527792';
+
+query II
+SELECT count(*), sum(id) FROM read_csv('__TEST_DIR__/prefetch_many.csv');
+----
+250000	31249875000
+
+# Prefetch off: the read is the single stream of before.
+statement ok
+SET sshfs_prefetch_sessions = 0;
+
+statement ok
+SET GLOBAL sshfs_tee = '__TEST_DIR__/prefetch_off.csv	sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/prefetch_test.csv	9527792';
+
+query II
+SELECT count(*), sum(id) FROM read_csv('__TEST_DIR__/prefetch_off.csv');
+----
+250000	31249875000
+
+# A file smaller than the minimum is not prefetched, and reads the same.
+statement ok
+SET sshfs_prefetch_sessions = 4;
+
+statement ok
+SET sshfs_prefetch_min_size_mb = 64;
+
+statement ok
+SET GLOBAL sshfs_tee = '__TEST_DIR__/prefetch_small.csv	sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/prefetch_test.csv	9527792';
+
+query II
+SELECT count(*), sum(id) FROM read_csv('__TEST_DIR__/prefetch_small.csv');
+----
+250000	31249875000
+
+# A file replaced while its copy is being made fails the read, prefetch or not (the size it began from is wrong).
+statement ok
+SET sshfs_prefetch_min_size_mb = 0;
+
+statement ok
+SET GLOBAL sshfs_tee = '__TEST_DIR__/prefetch_stale.csv	sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/prefetch_test.csv	9527791';
+
+statement error
+SELECT count(*), sum(id) FROM read_csv('__TEST_DIR__/prefetch_stale.csv');
+----
+changed on the server
+
+statement ok
+DROP SECRET sshfs_prefetch_test;

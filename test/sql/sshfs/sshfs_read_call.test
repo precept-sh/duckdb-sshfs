@@ -71,14 +71,28 @@ SELECT count(*), sum(id) FROM read_csv('sftp://${SSHFS_TEST_USERNAME}@localhost:
 ----
 250000	31249875000
 
-# A direct read of the whole file as bytes, in 64 KiB calls: the same bytes as the server holds
+# The tee writes the same bytes whatever the call size: the copy of a file read in 64 KiB calls is the file.
 statement ok
 SET sshfs_read_call_kb = 64;
 
+statement ok
+SET GLOBAL sshfs_tee = '__TEST_DIR__/read_call_copy.csv	sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/read_call_test.csv	9527792';
+
+query II
+SELECT count(*), sum(id) FROM read_csv('__TEST_DIR__/read_call_copy.csv');
+----
+250000	31249875000
+
 query I
-SELECT size FROM read_blob('sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/read_call_test.csv');
+SELECT size FROM read_blob('__TEST_DIR__/read_call_copy.csv');
 ----
 9527792
+
+# Read again: the copy is whole, a plain local file
+query II
+SELECT count(*), sum(id) FROM read_csv('__TEST_DIR__/read_call_copy.csv');
+----
+250000	31249875000
 
 statement ok
 DROP SECRET sshfs_read_call_test;
