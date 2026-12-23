@@ -133,6 +133,12 @@ private:
   bool prefetch_closed = false;
   idx_t seq_end = 0; // where the last range served ended
   idx_t seq_run = 0; // bytes served in a row up to seq_end
+  // A file with no tee is prefetched into a bounded window in memory (WindowPrefetchSink); `window` is that sink while
+  // the prefetcher runs.
+  WindowPrefetchSink *window = nullptr;
+  size_t FetchWindowed(char *dst, size_t n, idx_t offset);
+  // The size the prefetch works on: the tee's, or the file's as the first fetch saw it (0 when unknown).
+  idx_t PrefetchFileSize() const;
   bool PrefetchEligible() const;
   bool PrefetchWanted(idx_t at);
   void StartPrefetch();

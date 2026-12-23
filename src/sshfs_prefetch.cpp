@@ -1,9 +1,99 @@
 #include "sshfs_prefetch.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <exception>
 
 namespace duckdb {
+
+WindowPrefetchSink::WindowPrefetchSink(uint64_t size_p, uint64_t chunk_size_p)
+    : size(size_p), chunk_size(std::max<uint64_t>(chunk_size_p, 1)) {}
+
+uint64_t WindowPrefetchSink::CoveredEnd(uint64_t offset) {
+  std::lock_guard<std::mutex> guard(lock);
+  auto held = chunks.find(offset / chunk_size);
+  if (held == chunks.end()) {
+    return offset;
+  }
+  const uint64_t end = (offset / chunk_size) * chunk_size + held->second->filled;
+  return end > offset ? end : offset;
+}
+
+void WindowPrefetchSink::Record(const char *src, size_t n, uint64_t offset) {
+  if (n == 0) {
+    return;
+  }
+  const uint64_t index = offset / chunk_size;
+  const uint64_t chunk_start = index * chunk_size;
+  if (offset + n > chunk_start + chunk_size) {
+    throw std::runtime_error("a range recorded across a chunk boundary");
+  }
+  std::shared_ptr<Chunk> chunk;
+  {
+    std::lock_guard<std::mutex> guard(lock);
+    if (index < first_retained || index >= end_retained) {
+      return; // the reader has passed this chunk, or moved away from it
+    }
+    auto &slot = chunks[index];
+    if (!slot) {
+      slot = std::make_shared<Chunk>();
+      slot->length = std::min<uint64_t>(chunk_size, size - chunk_start);
+      slot->bytes.reset(new char[slot->length]);
+      peak = std::max(peak, chunks.size());
+    }
+    chunk = slot;
+    if (offset > chunk_start + chunk->filled) {
+      throw std::runtime_error("a range recorded past the end of what the window holds of its chunk");
+    }
+  }
+  // Only the helper that has the chunk writes it, and the reader reads below `filled`, which moves after the write.
+  const uint64_t have = chunk->filled; // written under the lock below, by this chunk's only writer
+  const uint64_t end = offset + n - chunk_start;
+  if (end <= have) {
+    return;
+  }
+  std::memcpy(chunk->bytes.get() + have, src + (chunk_start + have - offset), end - have);
+  std::lock_guard<std::mutex> guard(lock);
+  chunk->filled = std::max(chunk->filled, end);
+}
+
+void WindowPrefetchSink::ReadLocal(char *dst, size_t n, uint64_t offset) {
+  size_t done = 0;
+  while (done < n) {
+    const uint64_t at = offset + done;
+    const uint64_t index = at / chunk_size;
+    std::shared_ptr<Chunk> chunk;
+    uint64_t filled = 0;
+    {
+      std::lock_guard<std::mutex> guard(lock);
+      auto held = chunks.find(index);
+      if (held != chunks.end()) {
+        chunk = held->second;
+        filled = chunk->filled;
+      }
+    }
+    const uint64_t within = at - index * chunk_size;
+    if (!chunk || within >= filled) {
+      throw std::runtime_error("a read of a range the window does not hold");
+    }
+    const size_t m = static_cast<size_t>(std::min<uint64_t>(n - done, filled - within));
+    std::memcpy(dst + done, chunk->bytes.get() + within, m);
+    done += m;
+  }
+}
+
+void WindowPrefetchSink::Retain(uint64_t first_chunk, uint64_t end_chunk) {
+  std::lock_guard<std::mutex> guard(lock);
+  first_retained = first_chunk;
+  end_retained = end_chunk;
+  chunks.erase(chunks.begin(), chunks.lower_bound(first_chunk));
+  chunks.erase(chunks.lower_bound(end_chunk), chunks.end());
+}
+
+size_t WindowPrefetchSink::PeakChunks() {
+  std::lock_guard<std::mutex> guard(lock);
+  return peak;
+}
 
 SFTPPrefetcher::SFTPPrefetcher(PrefetchConfig config_p, PrefetchSink &sink_p, SourceFactory factory_p)
     : config(std::move(config_p)), sink(sink_p), factory(std::move(factory_p)) {

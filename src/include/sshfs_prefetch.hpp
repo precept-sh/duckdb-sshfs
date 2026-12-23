@@ -39,6 +39,41 @@ public:
   virtual bool IsComplete() = 0;
 };
 
+// A bounded window of chunks in memory, for a file read once (no tee, so no copy to fill). Helpers record whole chunks into
+// it in order; the reader copies out of it and drops what it has passed. Only the chunks from the reader's chunk to the
+// end of the prefetcher's window are held, so memory is that many chunks.
+class WindowPrefetchSink final : public PrefetchSink {
+public:
+  WindowPrefetchSink(uint64_t size, uint64_t chunk_size);
+  uint64_t Size() override { return size; }
+  uint64_t CoveredEnd(uint64_t offset) override;
+  uint64_t NextCoveredStart(uint64_t) override { return size; }
+  // Appends to the chunk's filled prefix. A range before what is held is ignored, a range after it is an error. Bytes of
+  // a chunk the reader has dropped are discarded.
+  void Record(const char *src, size_t n, uint64_t offset) override;
+  bool IsComplete() override { return false; }
+  // Copies `n` bytes at `offset` out of the window; the range must be covered.
+  void ReadLocal(char *dst, size_t n, uint64_t offset);
+  // Frees every chunk outside [first_chunk, end_chunk): what the reader has passed, and what a seek left beyond.
+  void Retain(uint64_t first_chunk, uint64_t end_chunk);
+  // The most chunks held at once.
+  size_t PeakChunks();
+
+private:
+  struct Chunk {
+    std::unique_ptr<char[]> bytes;
+    uint64_t length = 0; // the chunk's size (the last one may be short)
+    uint64_t filled = 0;
+  };
+  const uint64_t size;
+  const uint64_t chunk_size;
+  std::mutex lock;
+  std::map<uint64_t, std::shared_ptr<Chunk>> chunks;
+  uint64_t first_retained = 0;
+  uint64_t end_retained = UINT64_MAX;
+  size_t peak = 0;
+};
+
 // One helper's connection to the remote file.
 class PrefetchSource {
 public:

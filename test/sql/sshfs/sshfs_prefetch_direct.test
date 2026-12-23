@@ -1,0 +1,114 @@
+# name: test/sql/sshfs/sshfs_prefetch_direct.test
+# description: A file read once (no tee) is prefetched into a bounded window: the rows and bytes are those of the file whatever the sessions, chunk size or stop
+# group: [sshfs]
+
+require sshfs
+
+require-env SSHFS_TEST_SERVER_AVAILABLE 1
+
+require-env SSHFS_TEST_USERNAME
+
+require-env SSHFS_TEST_PORT
+
+# Override default behaviour of skipping errors
+set ignore_error_messages
+
+statement ok
+CREATE SECRET sshfs_prefetch_direct_test (
+    TYPE SSH,
+    USERNAME '${SSHFS_TEST_USERNAME}',
+    KEY_PATH 'scripts/test-ssh-key',
+    PORT ${SSHFS_TEST_PORT}
+);
+
+# 9527792 bytes, 250000 rows: 38 chunks of 256 KiB
+statement ok
+COPY (SELECT range AS id, 'row ' || range::VARCHAR AS name, repeat('x', 20) AS pad FROM range(250000)) TO 'sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/prefetch_direct_test.csv' (HEADER, DELIMITER ',');
+
+# The reference: no prefetch, one stream.
+statement ok
+SET sshfs_prefetch_sessions = 0;
+
+query II
+SELECT count(*), sum(id) FROM read_csv('sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/prefetch_direct_test.csv');
+----
+250000	31249875000
+
+statement ok
+CREATE TABLE reference AS SELECT md5(content) AS digest, size FROM read_blob('sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/prefetch_direct_test.csv');
+
+# Prefetch for every size, in small chunks, so the 9.5 MB file is prefetched through the window.
+statement ok
+SET sshfs_prefetch_min_size_mb = 0;
+
+statement ok
+SET sshfs_prefetch_chunk_kb = 256;
+
+statement ok
+SET sshfs_prefetch_sessions = 4;
+
+query II
+SELECT count(*), sum(id) FROM read_csv('sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/prefetch_direct_test.csv');
+----
+250000	31249875000
+
+# The bytes read through the window are the file's, byte for byte.
+query I
+SELECT (SELECT md5(content) FROM read_blob('sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/prefetch_direct_test.csv')) = (SELECT digest FROM reference);
+----
+true
+
+# A read that stops early (a LIMIT) leaves nothing behind and the next read is whole.
+query I
+SELECT count(*) FROM (SELECT * FROM read_csv('sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/prefetch_direct_test.csv') LIMIT 10);
+----
+10
+
+query II
+SELECT count(*), sum(id) FROM read_csv('sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/prefetch_direct_test.csv');
+----
+250000	31249875000
+
+# Two sessions with 4 MiB chunks (a window of 16 MiB: the whole file).
+statement ok
+SET sshfs_prefetch_sessions = 2;
+
+statement ok
+SET sshfs_prefetch_chunk_kb = 4096;
+
+query II
+SELECT count(*), sum(id) FROM read_csv('sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/prefetch_direct_test.csv');
+----
+250000	31249875000
+
+# More sessions than the limit of 8 (clamped to 8) with 64 KiB chunks: some logins may be refused, the read is the same.
+statement ok
+SET sshfs_prefetch_sessions = 16;
+
+statement ok
+SET sshfs_prefetch_chunk_kb = 64;
+
+query II
+SELECT count(*), sum(id) FROM read_csv('sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/prefetch_direct_test.csv');
+----
+250000	31249875000
+
+query I
+SELECT (SELECT md5(content) FROM read_blob('sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/prefetch_direct_test.csv')) = (SELECT digest FROM reference);
+----
+true
+
+# A file smaller than the minimum is read as before.
+statement ok
+SET sshfs_prefetch_sessions = 4;
+
+statement ok
+SET sshfs_prefetch_min_size_mb = 64;
+
+query II
+SELECT count(*), sum(id) FROM read_csv('sftp://${SSHFS_TEST_USERNAME}@localhost:${SSHFS_TEST_PORT}/upload/prefetch_direct_test.csv');
+----
+250000	31249875000
+
+statement ok
+DROP SECRET sshfs_prefetch_direct_test;

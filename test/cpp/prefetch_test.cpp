@@ -443,9 +443,9 @@ static void TestRecordFailure() {
   SFTPPrefetcher prefetcher(SmallConfig(2), sink, FactoryOf(world, size));
   prefetcher.Start();
   uint64_t fetch_end = 0;
-  CHECK(prefetcher.Acquire(0, fetch_end) == SFTPPrefetcher::Need::Fetch);
   std::string message;
   try {
+    prefetcher.Acquire(0, fetch_end); // may already see the failure, when the helpers are quick
     uint64_t again = 0;
     for (int i = 0; i < 5000 && message.empty(); i++) {
       prefetcher.Acquire(2 * 64 * KiB, again); // a chunk a helper is writing
@@ -539,6 +539,198 @@ static void TestSessionClamp() {
   CHECK(ClampPrefetchSessions(1000000) == 8);
 }
 
+// ---- Single pass (no tee): the prefetcher fills a bounded in-memory window --------------------------------------------
+
+// The reader as FetchInto drives it with a window: bytes the window holds are copied out (and checked against the
+// pattern), the rest are fetched by the reader itself. The window keeps only the chunks from the reader's chunk on.
+static uint64_t ReadThroughWindow(SFTPPrefetcher &prefetcher, WindowPrefetchSink &window, uint64_t chunk_size, size_t ahead,
+                                  uint64_t stop_at, uint64_t *delivered_out = nullptr, bool *fetched_alone = nullptr) {
+  uint64_t at = 0;
+  std::vector<char> bytes;
+  while (at < stop_at) {
+    if (g_reader_delay_us > 0) {
+      std::this_thread::sleep_for(std::chrono::microseconds(g_reader_delay_us));
+    }
+    window.Retain(at / chunk_size, at / chunk_size + ahead);
+    const uint64_t held_to = window.CoveredEnd(at);
+    if (held_to > at) {
+      const uint64_t to = std::min(held_to, stop_at);
+      bytes.resize(to - at);
+      window.ReadLocal(bytes.data(), bytes.size(), at);
+      for (uint64_t i = at; i < to; i++) {
+        CHECK(bytes[i - at] == PatternByte(i)); // delivered in order, byte for byte
+      }
+      at = to;
+      continue;
+    }
+    uint64_t fetch_end = 0;
+    if (prefetcher.Acquire(at, fetch_end) == SFTPPrefetcher::Need::Covered) {
+      continue;
+    }
+    CHECK(fetch_end > at);
+    at = std::min(fetch_end, stop_at); // the reader fetched [at, to) itself: it is delivered, not recorded
+    if (fetched_alone) {
+      *fetched_alone = true;
+    }
+  }
+  if (delivered_out) {
+    *delivered_out = at;
+  }
+  return at;
+}
+
+static PrefetchConfig WindowConfig(size_t sessions) {
+  auto config = SmallConfig(sessions);
+  config.initial_ahead = config.max_ahead = 2 * sessions; // memory: sessions x chunk x 2
+  return config;
+}
+
+// The window delivers the file in order, byte for byte, and never holds more than 2 x sessions chunks.
+static void TestWindowOrderAndBound() {
+  const uint64_t size = 64 * KiB * 80 + 777;
+  const size_t sessions = 3;
+  WindowPrefetchSink window(size, 64 * KiB);
+  World world;
+  world.delay_us = 300;
+  g_reader_delay_us = 400; // a reader slower than the helpers: they run to the end of the window and wait there
+  SFTPPrefetcher prefetcher(WindowConfig(sessions), window, FactoryOf(world, size));
+  prefetcher.Start();
+  CHECK(ReadThroughWindow(prefetcher, window, 64 * KiB, 2 * sessions, size) == size);
+  g_reader_delay_us = 0;
+  auto stats = prefetcher.Stop(size);
+  CHECK(window.PeakChunks() <= 2 * sessions);
+  CHECK(window.PeakChunks() >= sessions); // and the helpers did fill it
+  uint64_t by_helpers = 0;
+  for (auto bytes : stats.bytes_per_session) {
+    by_helpers += bytes;
+  }
+  CHECK(by_helpers > size / 2);
+  CHECK(world.opens == world.closes);
+}
+
+// A reader that does not move holds the window: helpers fetch at most 2 x sessions chunks past it.
+static void TestWindowDoesNotRunAway() {
+  const uint64_t size = 64 * KiB * 400;
+  const size_t sessions = 4;
+  WindowPrefetchSink window(size, 64 * KiB);
+  World world;
+  SFTPPrefetcher prefetcher(WindowConfig(sessions), window, FactoryOf(world, size));
+  prefetcher.Start();
+  uint64_t fetch_end = 0;
+  CHECK(prefetcher.Acquire(0, fetch_end) == SFTPPrefetcher::Need::Fetch); // the reader sits in chunk 0
+  CHECK(WaitFor([&] { return world.max_end_read >= 8 * 64 * KiB; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  CHECK(world.max_end_read == 8 * 64 * KiB); // chunks 1..7, nothing past the window of 8
+  CHECK(window.PeakChunks() <= 8);
+  prefetcher.Stop(0);
+}
+
+// A read that stops (a LIMIT) stops the helpers: what was fetched is within the window, nothing after Stop.
+static void TestWindowCancel() {
+  const uint64_t size = 64 * KiB * 4000;
+  const size_t sessions = 4;
+  WindowPrefetchSink window(size, 64 * KiB);
+  World world;
+  world.delay_us = 100;
+  SFTPPrefetcher prefetcher(WindowConfig(sessions), window, FactoryOf(world, size));
+  prefetcher.Start();
+  const uint64_t stop_at = 3 * 64 * KiB;
+  ReadThroughWindow(prefetcher, window, 64 * KiB, 2 * sessions, stop_at);
+  prefetcher.Stop(stop_at);
+  const uint64_t after = world.bytes_read;
+  CHECK(world.max_end_read <= stop_at + (2 * sessions + 1) * 64 * KiB);
+  CHECK(world.opens == world.closes);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  CHECK(world.bytes_read == after);
+}
+
+// A failed range is retried; a range that keeps failing fails the read; refused logins leave fewer sessions, down to the
+// reader alone.
+static void TestWindowRetryAndFallback() {
+  const uint64_t size = 64 * KiB * 24;
+  {
+    WindowPrefetchSink window(size, 64 * KiB);
+    World world;
+    world.delay_us = 200;
+    world.fail_from = 6 * 64 * KiB;
+    world.fail_to = 7 * 64 * KiB;
+    world.fail_budget = 2;
+    g_reader_delay_us = 3000;
+    SFTPPrefetcher prefetcher(WindowConfig(2), window, FactoryOf(world, size));
+    prefetcher.Start();
+    CHECK(ReadThroughWindow(prefetcher, window, 64 * KiB, 4, size) == size);
+    g_reader_delay_us = 0;
+    CHECK(prefetcher.Stop(size).retries >= 1);
+  }
+  {
+    WindowPrefetchSink window(size, 64 * KiB);
+    World world;
+    world.delay_us = 200;
+    world.fail_from = 6 * 64 * KiB;
+    world.fail_to = 7 * 64 * KiB;
+    world.fail_budget = -1;
+    g_reader_delay_us = 3000;
+    SFTPPrefetcher prefetcher(WindowConfig(2), window, FactoryOf(world, size));
+    prefetcher.Start();
+    std::string message;
+    try {
+      ReadThroughWindow(prefetcher, window, 64 * KiB, 4, size);
+    } catch (const std::runtime_error &e) {
+      message = e.what();
+    }
+    g_reader_delay_us = 0;
+    CHECK(message.find("failed after 3 attempts") != std::string::npos);
+    prefetcher.Stop(0);
+  }
+  {
+    WindowPrefetchSink window(size, 64 * KiB);
+    World world;
+    world.refuse_first = 2;
+    SFTPPrefetcher prefetcher(WindowConfig(4), window, FactoryOf(world, size));
+    prefetcher.Start();
+    CHECK(ReadThroughWindow(prefetcher, window, 64 * KiB, 8, size) == size);
+    CHECK(prefetcher.Stop(size).sessions_connected == 2);
+  }
+  {
+    WindowPrefetchSink window(size, 64 * KiB);
+    World world;
+    world.refuse_all = true;
+    SFTPPrefetcher prefetcher(WindowConfig(4), window, FactoryOf(world, size));
+    prefetcher.Start();
+    bool alone = false;
+    CHECK(ReadThroughWindow(prefetcher, window, 64 * KiB, 8, size, nullptr, &alone) == size);
+    CHECK(alone); // the reader fetched every chunk: one stream, as before
+    CHECK(prefetcher.Stop(size).sessions_connected == 0);
+    CHECK(world.bytes_read == 0);
+  }
+}
+
+// The window itself: appends in order, drops what the reader passed, ignores bytes of dropped chunks.
+static void TestWindowSink() {
+  WindowPrefetchSink window(64 * KiB * 4 + 10, 64 * KiB);
+  std::vector<char> bytes(64 * KiB);
+  for (size_t i = 0; i < bytes.size(); i++) {
+    bytes[i] = PatternByte(i);
+  }
+  window.Record(bytes.data(), 1000, 0);
+  CHECK(window.CoveredEnd(0) == 1000);
+  CHECK(window.CoveredEnd(1000) == 1000);
+  window.Record(bytes.data() + 500, 1500, 500); // overlaps what is held: the new part is appended
+  CHECK(window.CoveredEnd(0) == 2000);
+  bool gap_refused = false;
+  try {
+    window.Record(bytes.data(), 100, 5000); // a gap in a chunk
+  } catch (const std::runtime_error &) {
+    gap_refused = true;
+  }
+  CHECK(gap_refused);
+  window.Retain(1, 3); // chunk 0 is dropped
+  CHECK(window.CoveredEnd(0) == 0);
+  window.Record(bytes.data(), 100, 2000); // late bytes of a dropped chunk are discarded, not an error
+  CHECK(window.CoveredEnd(0) == 0);
+  CHECK(window.CoveredEnd(64 * KiB * 4) == 64 * KiB * 4);
+}
+
 int main() {
   const std::pair<const char *, void (*)()> tests[] = {
       {"ordering", TestOrdering},
@@ -554,6 +746,11 @@ int main() {
       {"pause and seek", TestPauseAndSeek},
       {"reader waits for helper", TestReaderWaitsForHelper},
       {"session clamp", TestSessionClamp},
+      {"window sink", TestWindowSink},
+      {"window order and bound", TestWindowOrderAndBound},
+      {"window does not run away", TestWindowDoesNotRunAway},
+      {"window cancel", TestWindowCancel},
+      {"window retry and fallback", TestWindowRetryAndFallback},
   };
   for (const auto &test : tests) {
     const auto start = std::chrono::steady_clock::now();

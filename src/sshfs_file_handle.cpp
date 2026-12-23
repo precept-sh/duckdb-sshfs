@@ -248,6 +248,7 @@ void SSHFSFileHandle::DropReadAheadIfChanged() {
   }
   SSHFS_LOG("  [READ] " << path << " changed on the server: dropping the "
                        << "read-ahead buffer and the read handle");
+  StopPrefetch(seq_end); // its window holds the bytes of the file that was
   CloseReadHandle();
   ra_len = 0;
   ra_stats = now;
@@ -266,7 +267,7 @@ void SSHFSFileHandle::DropReadAheadIfChanged() {
 // chunk a helper has, and fetches a chunk itself only when no helper has it.
 size_t SSHFSFileHandle::FetchInto(char *dst, size_t n, idx_t offset) {
   if (!tee) {
-    return FetchRemote(dst, n, offset);
+    return FetchWindowed(dst, n, offset);
   }
   size_t total = 0;
   while (total < n && offset + total < tee->size) {
@@ -320,11 +321,75 @@ size_t SSHFSFileHandle::FetchInto(char *dst, size_t n, idx_t offset) {
   return total;
 }
 
+// A file read once, with no tee: the same helpers fetch the chunks ahead of the reader, into a window of 2 x sessions
+// chunks in memory instead of a copy. The reader takes what the window holds, in order, and drops what it has passed; it
+// waits for a chunk a helper has and fetches a chunk itself when none does, so a refused login or a seek costs only the
+// helper, never the read.
+size_t SSHFSFileHandle::FetchWindowed(char *dst, size_t n, idx_t offset) {
+  const idx_t size = PrefetchFileSize();
+  if (size == 0 || !PrefetchEligible()) {
+    return FetchRemote(dst, n, offset);
+  }
+  const idx_t chunk = connection_params.prefetch_chunk_size;
+  size_t total = 0;
+  while (total < n && offset + total < size) {
+    idx_t at = offset + total;
+    if (at != seq_end) {
+      seq_run = 0;
+      if (prefetcher) {
+        prefetcher->Pause();
+      }
+    }
+    size_t want = static_cast<size_t>(std::min<idx_t>(n - total, size - at));
+    bool bounded = false;
+    if (PrefetchWanted(at)) {
+      window->Retain(at / chunk, at / chunk + 2 * connection_params.prefetch_sessions);
+      idx_t held_to = window->CoveredEnd(at);
+      if (held_to > at) {
+        size_t m = static_cast<size_t>(std::min<idx_t>(want, held_to - at));
+        window->ReadLocal(dst + total, m, at);
+        total += m;
+        seq_end = at + m;
+        seq_run += m;
+        continue;
+      }
+      idx_t fetch_end = 0;
+      try {
+        if (prefetcher->Acquire(at, fetch_end) == SFTPPrefetcher::Need::Covered) {
+          continue;
+        }
+      } catch (const std::runtime_error &e) {
+        throw IOException("%s: %s", path, e.what());
+      }
+      want = static_cast<size_t>(std::min<idx_t>(want, fetch_end - at));
+      bounded = true;
+    } else if (!prefetcher) {
+      // Fetched up to the point that starts the helpers, not all at once.
+      want = std::min<size_t>(want, chunk - seq_run);
+    }
+    size_t got = FetchRemote(dst + total, want, at, bounded);
+    if (got == 0) {
+      break; // the end of the file
+    }
+    total += got;
+    seq_end = at + got;
+    seq_run += got;
+  }
+  return total;
+}
+
+idx_t SSHFSFileHandle::PrefetchFileSize() const {
+  if (tee) {
+    return tee->size;
+  }
+  return ra_stats_taken && (ra_stats.flags & LIBSSH2_SFTP_ATTR_SIZE) ? static_cast<idx_t>(ra_stats.filesize) : 0;
+}
+
 // A big file read in order is prefetched. The run of reads that decides it is a chunk long, so a sniffing read that
 // stops, or a seeking reader (a footer, a zip's directory), starts no connections.
 bool SSHFSFileHandle::PrefetchEligible() const {
   return connection_params.prefetch_sessions > 0 && !prefetch_closed &&
-         tee->size >= connection_params.prefetch_min_size;
+         PrefetchFileSize() >= connection_params.prefetch_min_size;
 }
 
 bool SSHFSFileHandle::PrefetchWanted(idx_t at) {
@@ -349,12 +414,22 @@ void SSHFSFileHandle::StartPrefetch() {
   config.chunk_size = params.prefetch_chunk_size;
   config.max_attempts = params.prefetch_max_attempts;
   config.log = [](const std::string &message) { SSHFS_LOG("  [PREFETCH] " << message); };
+  if (!tee) {
+    // memory: sessions x chunk x 2, the window the helpers may fill ahead of the reader
+    config.initial_ahead = config.max_ahead = 2 * config.sessions;
+  }
 
   const bool check_mtime = ra_stats_taken && (ra_stats.flags & LIBSSH2_SFTP_ATTR_ACMODTIME);
   const uint64_t mtime = ra_stats.mtime;
-  const idx_t size = tee->size;
+  const idx_t size = PrefetchFileSize();
   auto remote_path = path;
-  prefetch_sink = make_uniq<TeePrefetchSink>(*tee);
+  if (tee) {
+    prefetch_sink = make_uniq<TeePrefetchSink>(*tee);
+  } else {
+    auto sink = make_uniq<WindowPrefetchSink>(size, config.chunk_size);
+    window = sink.get();
+    prefetch_sink = std::move(sink);
+  }
   prefetcher = make_uniq<SFTPPrefetcher>(
       config, *prefetch_sink, [params, remote_path, size, check_mtime, mtime]() {
         return std::unique_ptr<PrefetchSource>(
@@ -381,6 +456,7 @@ void SSHFSFileHandle::StopPrefetch(idx_t reader_position) {
                             << ", reader stalls " << stats.reader_stalls << ", retries " << stats.retries
                             << ", held past the reader " << stats.overshoot << " bytes");
   prefetcher.reset();
+  window = nullptr;
   prefetch_sink.reset();
   prefetch_closed = true; // not started again by a late read of a closed handle
 }
